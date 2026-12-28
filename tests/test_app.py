@@ -1,5 +1,6 @@
 """Drive the Pythonista client headlessly through the fake ui."""
 import os
+import re
 import sys
 
 import pytest
@@ -12,6 +13,7 @@ from regicide.campaign import party as P  # noqa: E402
 
 fakeui.install()
 import ui  # noqa: E402
+from app.widgets import Segments, Toggle  # noqa: E402
 
 from regicide.bots import greedy_policy, min_waste_discard  # noqa: E402
 from regicide.engine import PHASE_CHOOSE_NEXT, PHASE_DECIDE, PHASE_PLAY, PHASE_SUFFER  # noqa: E402
@@ -37,9 +39,52 @@ def _game_screen(app):
 
 
 def _tap_button(app, title):
-    b = ui.button(app, title)
+    try:
+        b = ui.button(app, title)
+    except KeyError:
+        # "Discard" also finds the suffer step's "Discard 8/10" (the tally rides on the button)
+        b = [v for v in ui.find(app, lambda v: isinstance(v, ui.Button) and not v.hidden
+                                and re.match(re.escape(title) + r" \d+/\d+$", v.title or ""))][0]
     assert b.enabled, "button %s disabled" % title
     ui.tap(app, *ui.root_point(app, b))
+
+
+def _pv(gs):
+    """What the selected cards would do, as the table shows it (no running text): the
+    ``Game.preview_play`` dict behind the header's numbers and the attack card's rows; {}
+    with nothing (or nothing legal) selected."""
+    return gs.enemy.projection or {}
+
+
+def _rows(gs):
+    """The attack card's rows for the selection, {name: value} (``forecast_rows``)."""
+    from app.screens import forecast_rows
+    pv = gs.enemy.projection
+    return dict(forecast_rows(gs.game, pv)) if pv else {}
+
+
+def _zone_ids(gs):
+    """The mission zone's row on the table (oldest first): the row has no title, the cards
+    and the header (the enemy's immunity icons) say what the zone does."""
+    return [c.id for c in gs.zone.cards]
+
+
+def _attack_card(app, gs):
+    """The attack's card (a tap left of the enemy's card in the header): its labels' texts,
+    top to bottom. The card is closed again."""
+    from app.screens import CardPopup
+    ui.tap(app, gs.enemy.x + 10, ui.root_point(app, gs.enemy)[1])
+    pops = [v for v in gs.app.subviews if isinstance(v, CardPopup)]
+    assert pops, "no attack card"
+    texts = [v.text for v in ui.find(pops[-1], lambda v: isinstance(v, ui.Label) and not v.hidden)]
+    pops[-1].close()
+    return texts
+
+
+def _logged(g):
+    """The engine's game log (Menu > Game log): what an action did lives there, the table
+    carries no running text."""
+    return "\n".join(g.log)
 
 
 def _tap_card(app, gs, card_id):
@@ -91,7 +136,7 @@ def test_menu_to_solo_game_and_play_with_taps(app):
     assert ui.button(app, "Main menu") is not None
 
 
-def test_illegal_selection_disables_play_and_shows_reason(app):
+def test_illegal_selection_disables_play_and_says_nothing(app):
     app.start_game(GameConfig(players=1), seed=2)
     gs = _game_screen(app)
     g = app.game
@@ -101,7 +146,8 @@ def test_illegal_selection_disables_play_and_shows_reason(app):
     if len(bad) == 2 and bad[0].rank != bad[1].rank:
         gs.hand.set_selection([bad[0].id, bad[1].id])
         assert not gs.right_btn.enabled
-        assert "same number" in gs.message.text or "Companion" in gs.message.text or "combo" in gs.message.text.lower()
+        # nothing forecast: the header keeps the enemy's own numbers, the attack card adds no rows
+        assert gs.enemy.projection is None and _rows(gs) == {} and not gs.enemy.warn
 
 
 def test_pass_and_play_handover_and_jester_choice(app):
@@ -232,10 +278,20 @@ def test_campaign_flow_win_then_mission2(app):
                 g.players[0].hand[0] = cid
                 break
         gs.refresh(after_action=False)
-    assert not gs.special_btn.hidden
+    # solo: the Flute has its own button beside the played cards (a solo player may yield)
+    assert gs.left_btn.title == "Yield" and gs.left_btn.enabled
+    assert not gs.special_btn.hidden and gs.special_btn.title == "Flute"
     _tap_button(app, "Flute")
+    # the Flute's box: the hand as a grid, the cards that may be stored bright; tap one, then Store
+    from app.screens import SpecialOverlay
+    ov = gs.overlay
+    assert isinstance(ov, SpecialOverlay) and set(ov.card_views) == set(g.players[0].hand)
+    bright = [c for c, v in ov.card_views.items() if not v.dimmed]
+    assert bright and all(2 <= g.card(c).value <= 5 for c in bright)
+    assert not ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Store"))
+    ui.tap(app, *ui.root_point(app, ov.card_views[bright[0]]))
     labels = [b.title for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Store"))]
-    assert labels
+    assert labels and g.card(bright[0]).label() in labels[0]
     ui.tap(app, *ui.root_point(app, ui.button(app, labels[0])))
     assert len(app.game.extra["flute"]) == 1
     assert any(v.badge == "flute" for v in gs.hand.views.values())
@@ -365,7 +421,8 @@ def test_kinfolk_flute_decision_overlay_add(app, tmp_path):
     from app.screens import DecisionOverlay, HandoverOverlay
     gs, g = _flute_attempt(app)
     gs.hand.set_selection(["3C"])
-    assert "Kinfolk Flute" in gs.message.text and "6 damage" in gs.message.text
+    # forecast as if nobody adds (the Kinfolk Flute's decision comes first): 3, doubled
+    assert _pv(gs)["decision_kind"] == "flute_add" and _pv(gs)["damage"] == 6 and _rows(gs)["Damage"] == "6"
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.deciding == 1
     # a handover-style overlay names the deciding player and the attack; the hand stays hidden
@@ -379,16 +436,18 @@ def test_kinfolk_flute_decision_overlay_add(app, tmp_path):
     assert gs.left_btn.title == "Pass" and gs.left_btn.enabled
     assert gs.right_btn.title == "Add" and not gs.right_btn.enabled
     assert gs.mid_btn.hidden
-    assert "Ben: add to Ana's 3♣ attack?" in gs.message.text
+    # Ben decides on the Kinfolk Flute for Ana's 3♣ (the decision names itself nowhere on the table)
+    assert g.decision["kind"] == "flute_add" and g.deciding == 1
+    assert g.plays[-1].player == 0 and g.plays[-1].card_ids == ["3C"]
     # only 3s are selectable
-    assert gs.hand.views["7C"].dimmed and gs.hand.views["AS"].dimmed and not gs.hand.views["3D"].dimmed
+    assert gs.hand.views["7C"].shaded and gs.hand.views["AS"].shaded and not gs.hand.views["3D"].shaded
     _tap_card(app, gs, "7C")
     assert gs.hand.selected == [] and not gs.right_btn.enabled
     _tap_card(app, gs, "3D")
     assert gs.hand.selected == ["3D"] and gs.right_btn.enabled
-    assert "12 damage" in gs.message.text
+    assert _pv(gs)["damage"] == 12 and _pv(gs)["attack"] == 6 and _rows(gs)["Damage"] == "12"
     _tap_card(app, gs, "3H")
-    assert gs.right_btn.enabled and "18 damage" in gs.message.text  # 3 + 3 + 3 = 9, doubled
+    assert gs.right_btn.enabled and _pv(gs)["damage"] == 18  # 3 + 3 + 3 = 9, doubled
     _tap_card(app, gs, "3H")
     _tap_button(app, "Add")
     assert g.phase == PHASE_SUFFER and g.active == 0 and g.enemy.hp == 8
@@ -397,8 +456,9 @@ def test_kinfolk_flute_decision_overlay_add(app, tmp_path):
     assert isinstance(gs.overlay, HandoverOverlay) and ui.button(app, "Show my hand")
     assert store.load_attempt(app.campaign.slot).to_dict() == g.to_dict()
     _tap_button(app, "Show my hand")
-    assert "Ben adds 3♦ (attack 6)" in gs.message_text and gs.right_btn.title == "Discard"
-    assert "suffers 10 damage" in gs.message.text
+    assert "Ben adds 3♦ to the attack (Kinfolk Flute): strength 6." in _logged(g)
+    assert gs.right_btn.title.startswith("Discard")
+    assert gs.right_btn.title == "Discard 0/10"
 
 
 def test_kinfolk_flute_decision_overlay_pass_and_undo(app):
@@ -436,7 +496,7 @@ def test_kinfolk_flute_open_hands_shows_the_decision_overlay_once(app):
     gs.hand.set_selection(["3D"])
     _tap_button(app, "Add")
     # open hands: no handover, straight to Ana's damage
-    assert g.phase == PHASE_SUFFER and gs.overlay is None and gs.right_btn.title == "Discard"
+    assert g.phase == PHASE_SUFFER and gs.overlay is None and gs.right_btn.title.startswith("Discard")
 
 
 def test_campaign_screens_render(app):
@@ -605,7 +665,7 @@ def test_swap_button_only_when_a_same_cost_alternative_exists(app):
 
 
 def test_mission3_zone_strip_and_exact_kill_pick_overlay(app):
-    from app.screens import PickOverlay
+    from app.screens import CardPickOverlay
     from regicide.campaign import missions as M
     from regicide.campaign import party as P
     from regicide.engine import PHASE_DECIDE
@@ -621,7 +681,7 @@ def test_mission3_zone_strip_and_exact_kill_pick_overlay(app):
     gs = _game_screen(app)
     g = app.game
     assert "ARC25" not in g.cards and g.enemy.name == "Instructor"
-    assert not gs.zone.hidden and gs.zone.title.startswith("Mission zone")
+    assert not gs.zone.hidden and _zone_ids(gs) == g.mission_zone == []
     set_hand(g, ["9S", "8H", "7D", "5C", "6D"])
     set_tavern_top(g, ["4H", "3S", "2D"])
     gs.refresh(after_action=False)
@@ -629,22 +689,25 @@ def test_mission3_zone_strip_and_exact_kill_pick_overlay(app):
     _tap_button(app, "Play")
     gs.hand.set_selection(["7D"])
     _tap_button(app, "Discard")
-    assert g.mission_zone == ["4H"] and "immune: Cleric" in gs.zone.title
+    # the 4♥ lies in the zone's row and makes the enemy immune to clerics (an icon on its card)
+    assert g.mission_zone == ["4H"] and _zone_ids(gs) == ["4H"]
+    assert "H" not in g.enemy.suits and "H" in g.rules.immune_suits(g) and "H" in gs.enemy.card_view.center_icons
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
-    assert any("mission zone" in t for t in texts)
+    assert "End of turn: 4♥ goes into the mission zone." in _logged(g)   # (the game log; the table says nothing)
     # exact kill: the pick overlay offers each zone card
     g.enemy.hp = 10
     set_hand(g, ["5C", "2D", "AS"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["5C"])
     _tap_button(app, "Play")
-    assert g.phase == PHASE_DECIDE and isinstance(gs.overlay, PickOverlay)
+    assert g.phase == PHASE_DECIDE and isinstance(gs.overlay, CardPickOverlay)
     assert ui.render(app).size[0] > 0
+    assert list(gs.overlay.card_views) == ["4H"] and gs.overlay.card_views["4H"].selected   # the only card: picked
     btns = [b for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Rescue"))]
     assert [b.title for b in btns] == ["Rescue 4♥ to the discard pile"]
     ui.tap(app, *ui.root_point(app, btns[0]))
     assert g.phase == "play" and g.enemies_defeated == 1 and "4H" in g.discard and gs.overlay is None
-    assert g.mission_zone == [] and "(empty)" in gs.zone.title
+    assert g.mission_zone == [] and not gs.zone.hidden and _zone_ids(gs) == [] and not gs.zone.overflows()
 
 
 # ---------------------------------------------------------------------------- mages
@@ -662,6 +725,25 @@ def _mage_attempt(app, names=("Solo",), relics=("emblem",), corrupted=()):
     return gs, app.game
 
 
+def _step(app, stepper, step):
+    """Tap the stepper's \u2212 (step -1) or + (step +1) key."""
+    x, y, w, h = stepper.key_rect(step)
+    cx, cy = ui.root_point(app, stepper)
+    ui.tap(app, cx - stepper.width / 2.0 + x + w / 2.0, cy - stepper.height / 2.0 + y + h / 2.0)
+
+
+def _pick_card(app, gs, cid, title):
+    """In a card grid box: tap the card, then the button that names it."""
+    ui.tap(app, *ui.root_point(app, gs.overlay.card_views[cid]))
+    _tap_button(app, title)
+
+
+def _random_order_first(app) -> bool:
+    """Nothing tapped yet: the order box offers "Random order" in the confirm button's place."""
+    titles = [b.title for b in ui.find(app, lambda v: isinstance(v, ui.Button) and not v.hidden)]
+    return ui.button(app, "Random order").enabled and not any(t.startswith("Confirm the order") for t in titles)
+
+
 def test_mage_peek_overlay_then_emblem_keep_overlay(app):
     from app import store
     from app.screens import EmblemKeepOverlay, MagePeekOverlay
@@ -672,38 +754,48 @@ def test_mage_peek_overlay_then_emblem_keep_overlay(app):
     set_tavern_top(g, ["6C", "7D", "4H", "3S", "2S", "AD"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["5M"])
-    assert "The mage reveals 5 cards" in gs.message.text and "5 damage" in gs.message.text
+    # the mage reveals 5 cards from the reserve (never which): forecast as if nothing were added
+    assert _pv(gs)["mage_peeks"][0] == 5 and _pv(gs)["damage"] == 5 and _rows(gs)["Damage"] == "5"
     assert g.tavern[:6] == ["6C", "7D", "4H", "3S", "2S", "AD"]       # the preview left the reserve alone
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "mage_peek"
     assert isinstance(gs.overlay, MagePeekOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert "Mage: 5 cards revealed" in texts
-    strip = ui.find(gs.overlay, lambda v: isinstance(v, CardStrip))[0]
-    assert [c.id for c in strip.cards] == ["6C", "7D", "4H", "3S", "2S"] and strip.dimmed == ["7D"]
-    assert len(strip.subviews) == 5 and [v.dimmed for v in strip.subviews] == [False, True, False, False, False]
-    adds = [b.title for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Add"))]
-    assert adds == ["Add 6♣ to the attack", "Add 4♥ to the attack", "Add 3♠ to the attack", "Add 2♠ to the attack"]
+    # the revealed cards as a grid, as revealed: the corrupted 7♦ dimmed and not tappable
+    assert not ui.find(gs.overlay, lambda v: isinstance(v, CardStrip))
+    views = gs.overlay.card_views
+    assert list(views) == ["6C", "7D", "4H", "3S", "2S"]
+    assert [views[c].dimmed for c in views] == [False, True, False, False, False] and not views["7D"].touch_enabled
+    adds = [b for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Add"))]
+    assert [b.title for b in adds] == ["Add a card to the attack"] and not adds[0].enabled
     assert ui.render(app).size[0] > 0
     assert store.load_attempt(app.campaign.slot).phase == PHASE_DECIDE  # autosaved mid-peek
-    _tap_button(app, "Add 6♣ to the attack")
+    _pick_card(app, gs, "6C", "Add 6♣ to the attack")
     assert g.plays[0].card_ids == ["5M", "6C"] and g.plays[0].value == 11
-    assert "adds 6♣ to the attack (Mage, strength 11)" in gs.message_text and "Azure Emblem" in gs.message_text
+    assert "Solo adds 6♣ to the attack (Mage): strength 11." in _logged(g)
+    assert "Azure Emblem: Solo may put one of the other revealed cards back on top of the reserve" in _logged(g)
     # Azure Emblem, solo: one of the other revealed cards may go back on top of the reserve
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "emblem_keep"
     assert isinstance(gs.overlay, EmblemKeepOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert "Azure Emblem" in texts
-    keeps = [b.title for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Keep"))]
-    assert keeps == ["Keep 7♦ on top of the reserve", "Keep 4♥ on top of the reserve",
-                     "Keep 3♠ on top of the reserve", "Keep 2♠ on top of the reserve"]
+    # the other revealed cards as a grid (as revealed): tap one, then keep it
+    assert list(gs.overlay.card_views) == ["7D", "4H", "3S", "2S"]
+    keeps = [b for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Keep"))]
+    assert [b.title for b in keeps] == ["Keep a card on top of the reserve"] and not keeps[0].enabled
     assert ui.button(app, "Discard them all")
     assert ui.render(app).size[0] > 0
+    ui.tap(app, *ui.root_point(app, gs.overlay.card_views["7D"]))
+    ui.tap(app, *ui.root_point(app, gs.overlay.card_views["4H"]))        # one card at a time
+    assert gs.overlay.picked == ["4H"] and gs.overlay.card_views["4H"].selected
+    assert not gs.overlay.card_views["7D"].selected
     _tap_button(app, "Keep 4♥ on top of the reserve")
     assert g.tavern[:2] == ["4H", "AD"] and {"7D", "3S", "2S"} <= set(g.discard)
     assert g.decision is None and g.phase == PHASE_SUFFER and g.enemy.hp == 40 - 22
-    assert gs.overlay is None and gs.right_btn.title == "Discard"
-    assert "4♥ goes back on top of the reserve" in gs.message_text and "22 damage" in gs.message_text
+    assert gs.overlay is None and gs.right_btn.title.startswith("Discard")
+    assert "Azure Emblem: Solo puts 4♥ back on top of the reserve deck." in _logged(g)
+    assert "22 damage to King of H (18/40)." in _logged(g)
     assert store.load_attempt(app.campaign.slot).to_dict() == g.to_dict()
     # undo steps back into the keep decision, then (through the overlay's own menu button,
     # the decision cannot be dismissed) into the peek; Resume brings the overlay back
@@ -727,13 +819,13 @@ def test_mage_peek_overlay_with_nothing_to_add(app):
     set_tavern_top(g, ["7D"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["AM"])
-    assert "The mage reveals 1 card" in gs.message.text
+    assert _pv(gs)["mage_peeks"][0] == 1               # the short reserve: the mage reveals 1 card
     _tap_button(app, "Play")
     assert isinstance(gs.overlay, MagePeekOverlay)
     assert not ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Add"))
     _tap_button(app, "Nothing to add")
     assert g.decision is None and g.phase == PHASE_SUFFER and g.enemy.hp == 39 and "7D" in g.discard
-    assert "nothing may join the attack" in gs.message_text
+    assert "Mage: nothing may join the attack; 7♦ to the discard pile." in _logged(g)
 
 
 def test_emblem_place_handover_flow_for_two_players(app):
@@ -745,7 +837,8 @@ def test_emblem_place_handover_flow_for_two_players(app):
     set_tavern_top(g, ["6C", "4H", "3S", "2S", "2D"])
     gs.reveal_hand()
     gs.hand.set_selection(["5M"])
-    assert "Azure Emblem" in gs.message.text and "reveals 5 cards" in gs.message.text
+    # the others may place cards for the Azure Emblem first, then the mage reveals 5
+    assert _pv(gs)["decision_kind"] == "emblem_place" and _pv(gs)["mage_peeks"][0] == 5
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "emblem_place" and g.deciding == 1
     # Ben is asked first, flute-style: a handover panel, then his hand
@@ -758,9 +851,11 @@ def test_emblem_place_handover_flow_for_two_players(app):
     assert gs.overlay is None and [c.id for c in gs.hand.cards] == ["7C", "3D", "AS"]
     assert gs.left_btn.title == "Pass" and gs.left_btn.enabled
     assert gs.right_btn.title == "Place" and not gs.right_btn.enabled and gs.mid_btn.hidden
-    assert "Azure Emblem" in gs.message.text
+    # Ben's hand decides the Azure Emblem for Ana's attack (no caption: the buttons say it)
+    assert g.decision["kind"] == "emblem_place" and g.deciding == 1 and gs.shown_player == 1
+    assert g.plays[-1].player == 0 and g.plays[-1].card_ids == ["5M"]
     _tap_card(app, gs, "7C")
-    assert gs.hand.selected == ["7C"] and gs.right_btn.enabled and "7♣" in gs.message.text
+    assert gs.hand.selected == ["7C"] and gs.right_btn.enabled and gs.right_btn.title == "Place" and gs.shown_player == 1
     _tap_card(app, gs, "3D")                       # only one card may be placed
     assert gs.hand.selected == ["3D"] and gs.right_btn.enabled
     _tap_card(app, gs, "3D")
@@ -769,7 +864,7 @@ def test_emblem_place_handover_flow_for_two_players(app):
     _tap_button(app, "Place")
     # Ben was the last to ask, so the mage looks at once: his card is the first revealed
     assert "7C" not in g.players[1].hand and g.tavern[0] == "2D"
-    assert "Ben places a card on top of the reserve" in gs.message_text
+    assert "Ben places a card from hand on top of the reserve deck (Azure Emblem)." in _logged(g)
     # the phone goes back to Ana before her secret look
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "mage_peek" and g.deciding == 0
     assert isinstance(gs.overlay, HandoverOverlay) and gs.hand.cards == []
@@ -777,7 +872,7 @@ def test_emblem_place_handover_flow_for_two_players(app):
     assert isinstance(gs.overlay, MagePeekOverlay)
     assert g.decision["revealed"] == ["7C", "6C", "4H", "3S", "2S"]
     assert ui.render(app).size[0] > 0
-    _tap_button(app, "Add 7♣")          # five options: two columns with short titles
+    _pick_card(app, gs, "7C", "Add 7♣ to the attack")
     # (5 + 7) doubled kills the Justicar; the mage attack is banished and Ana plays on
     assert g.enemies_defeated == 1 and "5M" in g.banished and "7C" in g.banished
     assert g.phase == PHASE_PLAY and g.active == 0 and gs.overlay is None
@@ -845,37 +940,43 @@ def _mission_attempt(app, number, names=("Solo",), relics=(), beast=None):
     return gs, app.game
 
 
-def test_reaver_count_grid_then_pick_overlay(app):
+def test_reaver_count_stepper_then_pick_overlay(app):
     from app import store
     from app.screens import ReaverCountOverlay, ReaverPickOverlay
     from app.widgets import CardStrip
     from helpers import set_mission_enemy
     gs, g = _mission_attempt(app, 5)
-    assert not gs.zone.hidden and gs.zone.title.startswith("Mission zone")
+    assert not gs.zone.hidden and _zone_ids(gs) == g.mission_zone
     set_mission_enemy(g, "GRJH", hp=100)
     set_hand(g, ["5C", "5R", "9S", "8S", "7S"])
     set_tavern_top(g, ["7H", "2D", "3D"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["5C", "5R"])
     # the forecast counts the reaver's addition as 0: 10, doubled twice
-    assert "Reaver" in gs.message.text and "40 damage" in gs.message.text and "⛏︎ +0 then double" in gs.message.text
+    assert _pv(gs)["decision_kind"] == "reaver_count" and _pv(gs)["damage"] == 40
+    assert _pv(gs)["powers"]["R"]["added"] == 0 and _rows(gs)["Reaver"] == "+0 ×2"
     assert g.tavern[:3] == ["7H", "2D", "3D"]
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "reaver_count"
     assert isinstance(gs.overlay, ReaverCountOverlay)
-    numbers = [b.title for b in ui.find(gs.overlay, lambda v: isinstance(v, ui.Button) and v.title.isdigit())]
-    assert numbers == [str(n) for n in range(1, len(g.tavern) + 1)]   # a grid of counts, five per row
+    # a stepper from 1 to the whole reserve, starting at 1: + steps up, the button follows
+    st = gs.overlay.stepper
+    assert (st.lo, st.hi, st.value) == (1, len(g.tavern), 1) and ui.button(app, "Reveal 1")
+    assert not [b for b in ui.find(gs.overlay, lambda v: isinstance(v, ui.Button) and v.title.isdigit())]
     assert ui.render(app).size[0] > 0
     assert store.load_attempt(app.campaign.slot).phase == PHASE_DECIDE
-    _tap_button(app, "2")
+    _step(app, st, +1)
+    assert st.value == 2 and "2 of the %d reserve cards" % len(g.tavern) in gs.overlay.caption_label.text
+    _tap_button(app, "Reveal 2")
     assert g.decision["kind"] == "reaver_pick" and g.decision["revealed"] == ["7H", "2D"]
     assert isinstance(gs.overlay, ReaverPickOverlay)
-    strip = ui.find(gs.overlay, lambda v: isinstance(v, CardStrip))[0]
-    assert [c.id for c in strip.cards] == ["7H", "2D"] and strip.dimmed == []
-    adds = [b.title for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Add"))]
-    assert adds == ["Add 7♥'s strength (+7)", "Add 2♦'s strength (+2)"]
+    assert list(gs.overlay.card_views) == ["7H", "2D"] and not any(v.dimmed for v in gs.overlay.card_views.values())
+    adds = [b for b in ui.find(app, lambda v: isinstance(v, ui.Button) and v.title.startswith("Add"))]
+    assert [b.title for b in adds] == ["Add a card's strength"] and not adds[0].enabled
     assert ui.render(app).size[0] > 0
-    _tap_button(app, "Add 7♥'s strength (+7)")
+    ui.tap(app, *ui.root_point(app, gs.overlay.card_views["2D"]))
+    assert ui.button(app, "Add 2♦'s strength (+2)").enabled
+    _pick_card(app, gs, "7H", "Add 7♥'s strength (+7)")
     # mission 5 feeds the zone from the top of the banished pile: "What order?", the revealed
     # cards numbered as they are tapped, the last one on top
     from app.screens import OrderOverlay
@@ -885,20 +986,21 @@ def test_reaver_count_grid_then_pick_overlay(app):
     assert "What order?" in texts
     assert any("banished in any order" in t and "into the mission zone at the end of the turn" in t for t in texts)
     _assert_nothing_cut(gs.overlay)
-    assert not ui.button(app, "Confirm the order (0 of 2)").enabled and ui.render(app).size[0] > 0
+    assert _random_order_first(app) and ui.render(app).size[0] > 0
     ui.tap(app, *ui.root_point(app, gs.overlay.card_views["7H"]))
     ui.tap(app, *ui.root_point(app, gs.overlay.card_views["2D"]))
     assert gs.overlay.picked == ["7H", "2D"] and gs.overlay.card_views["2D"].badge == "2"
     _tap_button(app, "Confirm the order (2 of 2)")
     assert g.decision is None and g.enemy.hp == 100 - 68 and g.banished == ["MYLA7", "7H", "2D"]
-    assert gs.overlay is None and gs.right_btn.title == "Discard"
-    assert "doubled to 34" in gs.message_text and "68 damage" in gs.message_text
-    assert "2♦ on top of the banished pile" in gs.message_text
-    assert "suffers 10 damage" in gs.message.text
+    assert gs.overlay is None and gs.right_btn.title.startswith("Discard")
+    assert "10 + 7 = 17, doubled to 34. 7♥ + 2♦ banished." in _logged(g)
+    assert "68 damage to Sporeling (32/40)." in _logged(g)
+    assert "Solo banished them in the order 7♥, 2♦: 2♦ ends on top of the banished pile." in _logged(g)
+    assert gs.right_btn.title == "Discard 0/10"
 
 
 def test_scarlet_whistle_solo_pick_overlay_and_the_beast_choice(app):
-    from app.screens import CampaignScreen, OrderOverlay, PickOverlay
+    from app.screens import CampaignScreen, CardPickOverlay, OrderOverlay
     from helpers import set_discard
     app.new_campaign(1, ["Solo"])
     camp = app.campaign
@@ -923,10 +1025,11 @@ def test_scarlet_whistle_solo_pick_overlay_and_the_beast_choice(app):
     gs.refresh(after_action=False)
     assert ui.render(app).size[0] > 0                 # the B rank and the beast badge draw
     gs.hand.set_selection(["B_C"])
-    assert "Scarlet Whistle" in gs.message.text and "0 damage" in gs.message.text
+    # the Scarlet Whistle may add the top discard first; forecast without it: no damage
+    assert _pv(gs)["decision_kind"] == "whistle_take" and _pv(gs)["damage"] == 0
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "whistle_take"
-    assert isinstance(gs.overlay, PickOverlay)
+    assert isinstance(gs.overlay, CardPickOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert "Scarlet Whistle" in texts
     assert ui.button(app, "Add 6♦ from the discard pile") and ui.button(app, "Skip")
@@ -937,10 +1040,10 @@ def test_scarlet_whistle_solo_pick_overlay_and_the_beast_choice(app):
     # shown in the order they entered play; keeping it puts the Whistle's 6♦ (added last) on top
     assert isinstance(gs.overlay, OrderOverlay) and g.decision["kind"] == "played_discard_order"
     assert g.decision["options"] == ["B_C", "6D"] and "What order?" in [v.text for v in _labels(gs.overlay)]
-    assert "adds 6♦ from the discard pile (Scarlet Whistle, attack 12)" in gs.message_text
+    assert "Solo adds 6♦ from the discard pile to the attack (Scarlet Whistle): strength 12." in _logged(g)
     _tap_button(app, "Keep the order played")
     assert g.decision is None and g.enemies_defeated == 1 and gs.overlay is None and g.discard[:2] == ["6D", "B_C"]
-    assert "6♦ ends on top of the discard pile" in gs.message_text
+    assert "The played cards go on top of the discard pile in this order: B♣, 6♦ (6♦ ends on top)." in _logged(g)
 
 
 def test_scarlet_whistle_two_players_hand_decision_overlay(app):
@@ -952,7 +1055,7 @@ def test_scarlet_whistle_two_players_hand_decision_overlay(app):
     set_hand(g, ["7C", "3D", "2D"], player=1)
     gs.reveal_hand()
     gs.hand.set_selection(["AS"])
-    assert "Scarlet Whistle" in gs.message.text
+    assert _pv(gs)["decision_kind"] == "whistle_add"   # another player may add a card first
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "whistle_add" and g.deciding == 1
     assert isinstance(gs.overlay, DecisionOverlay) and gs.hand.cards == []
@@ -963,7 +1066,7 @@ def test_scarlet_whistle_two_players_hand_decision_overlay(app):
     assert gs.overlay is None and [c.id for c in gs.hand.cards] == ["7C", "3D", "2D"]
     assert gs.left_btn.title == "Pass" and gs.right_btn.title == "Add" and not gs.right_btn.enabled
     _tap_card(app, gs, "7C")
-    assert gs.hand.selected == ["7C"] and gs.right_btn.enabled and "attack 8" in gs.message.text
+    assert gs.hand.selected == ["7C"] and gs.right_btn.enabled and _pv(gs)["attack"] == 8 and _rows(gs)["Attack"] == "8"
     _tap_card(app, gs, "3D")                       # one card only
     assert gs.hand.selected == ["3D"]
     _tap_card(app, gs, "7C")
@@ -974,10 +1077,12 @@ def test_scarlet_whistle_two_players_hand_decision_overlay(app):
 
 def test_mission6_team_damage_seat_picker_flow(app):
     from app import store
-    from app.screens import HandoverOverlay, PickOverlay, TeamDamageOverlay
+    from app.screens import CardPickOverlay, HandoverOverlay, TeamDamageOverlay
     from helpers import set_mission_enemy
     gs, g = _mission_attempt(app, 6, names=("Ana", "Ben"))
-    assert g.mission_zone == ["MYLA7"] and not gs.zone.hidden and "Myla's team damage 7" in gs.zone.title
+    # Myla in the zone's row: her team damage is 7
+    assert g.mission_zone == ["MYLA7"] and not gs.zone.hidden and _zone_ids(gs) == ["MYLA7"]
+    assert g.rules.zone_strength(g) == 7
     set_mission_enemy(g, "GDQH", hp=9)
     set_hand(g, ["9S", "8D", "AD"], player=0)
     set_hand(g, ["3H", "4D", "7S", "2C"], player=1)
@@ -985,15 +1090,18 @@ def test_mission6_team_damage_seat_picker_flow(app):
     gs.hand.set_selection(["9S"])
     _tap_button(app, "Play")
     # the kill: move a card in play to the zone
-    assert g.decision["kind"] == "zone_move" and isinstance(gs.overlay, PickOverlay)
+    assert g.decision["kind"] == "zone_move" and isinstance(gs.overlay, CardPickOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert "Enemy defeated" in texts
     _tap_button(app, "Move 9♠ to the mission zone")
     # exact: rescue one zone card except Myla
-    assert g.decision["kind"] == "zone_rescue" and isinstance(gs.overlay, PickOverlay)
+    assert g.decision["kind"] == "zone_rescue" and isinstance(gs.overlay, CardPickOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert any("except Myla" in t for t in texts)
     assert not ui.find(app, lambda v: isinstance(v, ui.Button) and "Myla" in v.title)
+    # the whole zone shows, Myla dimmed; the one card that may be rescued comes picked
+    assert list(gs.overlay.card_views) == ["MYLA7", "9S"] and gs.overlay.card_views["MYLA7"].dimmed
+    assert gs.overlay.card_views["9S"].selected
     _tap_button(app, "Rescue 9♠ to the discard pile")
     # team damage: a seat picker, then the chosen player's hand
     assert g.decision["kind"] == "team_discard" and isinstance(gs.overlay, TeamDamageOverlay)
@@ -1011,10 +1119,12 @@ def test_mission6_team_damage_seat_picker_flow(app):
     assert "Pass the phone to" in texts and "Ben" in texts
     _tap_button(app, "Show my hand")
     assert gs.overlay is None and [c.id for c in gs.hand.cards] == ["3H", "4D", "7S", "2C"]
-    assert gs.left_btn.title == "Players" and gs.right_btn.title == "Discard" and not gs.right_btn.enabled
-    assert "Team damage: 7 to go. Ben" in gs.message.text
+    assert gs.left_btn.title == "Players" and gs.right_btn.title == "Discard 0/7" and not gs.right_btn.enabled
+    # Ben discards for the team damage: his hand, the 7 owed on the attack side
+    assert g.decision["kind"] == "team_discard" and gs.team_seat == 1 and gs.shown_player == 1
+    assert gs.enemy.paying == (0, 7)
     _tap_card(app, gs, "3H")
-    assert gs.right_btn.enabled and "worth 3" in gs.message.text
+    assert gs.right_btn.enabled and gs.right_btn.title == "Discard 3/7"
     _tap_card(app, gs, "4D")
     assert gs.hand.selected == ["4D"]                 # one card at a time
     _tap_button(app, "Players")                        # back to the picker without discarding
@@ -1038,12 +1148,13 @@ def test_mission6_team_damage_seat_picker_flow(app):
     assert isinstance(gs.overlay, HandoverOverlay)
     _tap_button(app, "Show my hand")
     _tap_card(app, gs, "8D")
-    assert ", enough" in gs.message.text
+    assert gs.right_btn.title == "Discard 8/4" and gs.enemy.paying == (8, 4)   # enough
     _tap_button(app, "Discard")
     assert g.decision is None and g.enemies_defeated == 1 and g.phase == PHASE_PLAY and g.active == 0
-    assert "Team damage satisfied" in gs.message_text and gs.overlay is None
+    # the team damage is satisfied: the last discard brought the total past the 7 owed
+    assert "Ana discards 8♦ for the team damage (11 of 7)." in _logged(g) and gs.overlay is None
     assert [c.id for c in gs.hand.cards] == ["AD"] and gs.right_btn.title == "Play"
-    assert "Myla's team damage 7" in gs.zone.title
+    assert _zone_ids(gs) == g.mission_zone and "MYLA7" in g.mission_zone and g.rules.zone_strength(g) == 7
 
 
 def test_mission6_solo_team_damage_shows_the_hand_at_once(app):
@@ -1057,7 +1168,8 @@ def test_mission6_solo_team_damage_shows_the_hand_at_once(app):
     _tap_button(app, "Move 5♠ to the mission zone")
     _tap_button(app, "Rescue 5♠ to the discard pile")
     assert g.decision["kind"] == "team_discard" and gs.overlay is None
-    assert gs.left_btn.title == "Suggest" and "Team damage: 7 to go" in gs.message.text
+    assert gs.left_btn.title == "Suggest" and gs.right_btn.title == "Discard 0/7" and gs.enemy.paying == (0, 7)
+    assert [c.id for c in gs.hand.cards] == g.players[0].hand    # the hand at once, no seat picker
     _tap_button(app, "Suggest")
     assert gs.hand.selected == ["8S"]                  # the smallest card that covers 7
     _tap_button(app, "Discard")
@@ -1083,11 +1195,12 @@ def test_mission4_cleanup_follows_the_selection_order_and_enemy_bonus(app):
     texts = [v.text for v in _labels(gs.overlay)]
     assert "What order?" in texts and any("Enemy defeated" in t and "strength adds to the enemy" in t for t in texts)
     _assert_nothing_cut(gs.overlay)
-    assert not ui.button(app, "Confirm the order (0 of 2)").enabled and ui.render(app).size[0] > 0
+    assert _random_order_first(app) and ui.render(app).size[0] > 0
     _tap_button(app, "Keep the order played")
     assert g.decision is None and gs.overlay is None
     assert g.discard == ["AS", "9C", "LABJD", "7D"] and g.enemies_defeated == 1
-    assert "A♠ ends on top of the discard pile" in gs.message_text and g.enemy_attack == 11
+    assert "The played cards go on top of the discard pile in this order: 9♣, A♠ (A♠ ends on top)." in _logged(g)
+    assert g.enemy_attack == 11
 
 
 def test_mission4_cleanup_what_order_takes_the_order_tapped(app):
@@ -1105,7 +1218,8 @@ def test_mission4_cleanup_what_order_takes_the_order_tapped(app):
     _tap_button(app, "Confirm the order (2 of 2)")
     # the first tapped went first, the last (9♣) ends on top and feeds the next enemy
     assert g.decision is None and gs.overlay is None and g.discard == ["9C", "AS", "LABJD", "7D"]
-    assert "9♣ ends on top of the discard pile" in gs.message_text and g.enemy_attack == 19
+    assert "The played cards go on top of the discard pile in this order: A♠, 9♣ (9♣ ends on top)." in _logged(g)
+    assert g.enemy_attack == 19
 
 
 def _mage_leftovers_to_order(app):
@@ -1121,7 +1235,7 @@ def _mage_leftovers_to_order(app):
     gs.hand.set_selection(["3M"])
     _tap_button(app, "Play")
     assert g.decision["kind"] == "mage_peek"
-    _tap_button(app, "Add 4♣ to the attack")
+    _pick_card(app, gs, "4C", "Add 4♣ to the attack")
     assert g.decision["kind"] == "discard_order"
     return gs, g
 
@@ -1134,7 +1248,7 @@ def test_mage_leftovers_what_order_overlay_numbers_the_cards_as_tapped(app):
     assert "What order?" in texts
     assert any("did not choose" in t and "the last ends on top" in t and "strength adds to the enemy" in t for t in texts)
     _assert_nothing_cut(gs.overlay)
-    assert not ui.button(app, "Confirm the order (0 of 2)").enabled and ui.render(app).size[0] > 0
+    assert _random_order_first(app) and ui.render(app).size[0] > 0
     # a tap numbers a card, a second tap takes the number back
     ui.tap(app, *ui.root_point(app, gs.overlay.card_views["2D"]))
     assert gs.overlay.picked == ["2D"] and gs.overlay.card_views["2D"].badge == "1"
@@ -1149,7 +1263,7 @@ def test_mage_leftovers_what_order_overlay_numbers_the_cards_as_tapped(app):
     # the first tapped went first, the last ends on top: 10 + 2 against the next attack
     assert g.decision is None and gs.overlay is None and g.discard[:3] == ["2D", "10H", "2S"]
     assert g.phase == PHASE_SUFFER and g.pending_damage == 12
-    assert "10♥ + 2♦ to the discard pile, 2♦ on top." in gs.message_text
+    assert "10♥ + 2♦ go to the discard pile in that order, 2♦ on top." in _logged(g)
 
 
 def test_a_game_saved_on_the_old_top_card_question_still_shows_it(app):
@@ -1168,7 +1282,7 @@ def test_a_game_saved_on_the_old_top_card_question_still_shows_it(app):
     assert ui.render(app).size[0] > 0
     _tap_button(app, "Put 2♦ on top")
     assert g.decision is None and gs.overlay is None and g.discard[:3] == ["2D", "10H", "2S"]
-    assert g.phase == PHASE_SUFFER and "10♥ + 2♦ to the discard pile, 2♦ on top." in gs.message_text
+    assert g.phase == PHASE_SUFFER and "10♥ + 2♦ to the discard pile, 2♦ on top." in _logged(g)
 
 
 
@@ -1185,14 +1299,17 @@ def test_druid_overlay_assigns_the_dealt_cards_to_four_slots(app):
     from app.widgets import CardView
     from helpers import set_discard, set_mission_enemy
     gs, g = _mission_attempt(app, 7)
-    assert "pilgrim deck" in gs.zone.title and "1 pilgrim" in gs.zone.title
+    # one pilgrim face up in the zone's row, the rest in the pilgrim deck
+    assert _zone_ids(gs) == g.mission_zone and [c.has("pilgrim") for c in gs.zone.cards] == [True]
+    assert g.extra["pilgrim_deck"]
     set_mission_enemy(g, "WLJH", hp=100)
     _empty_pilgrim_zone(g)
     set_hand(g, ["5U", "9S", "8S"])
     set_discard(g, ["2H", "3H", "4H", "6C", "7C", "AD"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["5U"])
-    assert "Druid" in gs.message.text and "5 damage" in gs.message.text and len(g.discard) == 6   # the forecast dealt nothing
+    # the Druid's deal and sort come first (forecast without them): 5 damage; the forecast dealt nothing
+    assert _pv(gs)["decision_kind"] == "druid_assign" and _pv(gs)["damage"] == 5 and len(g.discard) == 6
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "druid_assign" and isinstance(gs.overlay, DruidOverlay)
     dealt = g.decision["dealt"][0]
@@ -1230,55 +1347,63 @@ def test_druid_overlay_assigns_the_dealt_cards_to_four_slots(app):
     assert g.decision is None and gs.overlay is None
     assert g.banished[-1] == "AD" and "7C" in g.players[0].hand and g.tavern[0] == "6C" and g.tavern[-1] == "4H"
     assert sorted(g.discard) == ["2H", "3H"] and g.enemy.hp == 95 and g.phase == PHASE_SUFFER
-    assert "Druid: Solo: A♦ banished, 7♣ to hand" in gs.message_text and "2 cards back to the discard pile" in gs.message_text
+    assert "Druid: Solo sorts: A♦ banished, 7♣ to hand, 6♣ on top of the reserve, 4♥ under the reserve." in _logged(g)
+    assert "Druid: the 2 other cards go back to the discard pile, shuffled." in _logged(g)
     assert [c.id for c in gs.hand.cards] == g.players[0].hand
 
 
-def test_chanter_declare_grid_then_the_other_players_discard_down(app):
+def test_chanter_declare_stepper_then_the_other_players_discard_down(app):
     from app.screens import ChanterDeclareOverlay, DecisionOverlay
     from helpers import set_mission_enemy
     gs, g = _mission_attempt(app, 8, names=("Ana", "Ben"))
-    assert g.mission_zone == ["PILA"] and gs.zone.title == "Mission zone · enemy strength +0"
+    # the zone's pilgrim adds nothing to the enemy's strength: no mission line on the attack card
+    assert g.mission_zone == ["PILA"] and _zone_ids(gs) == ["PILA"] and g.rules.attack_bonus(g) == 0
     set_mission_enemy(g, "HEJ6", hp=100)
     set_hand(g, ["3T", "9S"], player=0)
     set_hand(g, ["2C", "3C", "4C", "5C", "6C", "7C"], player=1)
     set_tavern_top(g, ["AH", "2H", "3H", "4H", "5H", "6H", "7H", "8H"])
     gs.reveal_hand()
+    assert g.rules.attack_bonus(g) == 0 and "Mission" not in _attack_card(app, gs) and gs.overlay is None
     gs.hand.set_selection(["3T"])
-    assert "Chanter" in gs.message.text
+    assert _pv(gs)["decision_kind"] == "chanter_declare"   # the Chanter's declaration comes first
     _tap_button(app, "Play")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "chanter_declare" and isinstance(gs.overlay, ChanterDeclareOverlay)
-    numbers = [b.title for b in ui.find(gs.overlay, lambda v: isinstance(v, ui.Button) and v.title.isdigit())]
-    assert numbers == [str(n) for n in range(0, len(g.tavern) + 1)]
+    # 0 to the whole reserve, starting where Ana's hand (one card) fills up to the limit of 7
+    st = gs.overlay.stepper
+    assert (st.lo, st.hi, st.value) == (0, len(g.tavern), 6) and ui.button(app, "Everyone draws 6")
     assert ui.render(app).size[0] > 0
-    _tap_button(app, "3")
+    for _ in range(3):
+        _step(app, st, -1)
+    assert st.value == 3 and ui.button(app, "Everyone draws 3")
+    assert gs.overlay.caption_label.text == "You: 1 \u2192 4; Ben: 6 \u2192 9, discards 2 (limit 7)."
+    _tap_button(app, "Everyone draws 3")
     # Ana drew to 4 cards, Ben to 9: Ben must discard two; the phone goes to him first
     assert g.decision["kind"] == "chanter_discard" and g.deciding == 1
     assert isinstance(gs.overlay, DecisionOverlay) and gs.hand.cards == []
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert any("Ben: discard down to 7 cards" in t for t in texts) and any("must discard 2" in t for t in texts)
-    assert "Chanter: Ana declares 3" in gs.message_text
+    assert "Chanter: Ana declares 3; Ana draws 3, Ben draws 3." in _logged(g)
     _tap_button(app, "Show my hand")
-    assert gs.overlay is None and len(gs.hand.cards) == 9 and gs.right_btn.title == "Discard 2" and not gs.right_btn.enabled
+    assert gs.overlay is None and len(gs.hand.cards) == 9 and gs.right_btn.title == "Discard 0/2" and not gs.right_btn.enabled
     assert gs.left_btn.title == "Suggest" and gs.mid_btn.hidden
     _tap_card(app, gs, "7C")
-    assert not gs.right_btn.enabled and "(1 selected)" in gs.message.text
+    assert not gs.right_btn.enabled and gs.right_btn.title == "Discard 1/2"
     _tap_card(app, gs, "6C")
     assert gs.right_btn.enabled
     _tap_button(app, "Suggest")
     assert sorted(gs.hand.selected) == ["2C", "3C"]
-    _tap_button(app, "Discard 2")
+    _tap_button(app, "Discard 2/2")
     assert g.decision is None and len(g.players[1].hand) == 7 and set(g.discard[:2]) == {"2C", "3C"}
-    assert g.phase == PHASE_SUFFER and g.active == 0 and "Ben discards 2♣ + 3♣" in gs.message_text
+    assert g.phase == PHASE_SUFFER and g.active == 0 and "Chanter: Ben discards 2♣ + 3♣." in _logged(g)
     # back to Ana for her damage
     from app.screens import HandoverOverlay
     assert isinstance(gs.overlay, HandoverOverlay)
     _tap_button(app, "Show my hand")
-    assert gs.right_btn.title == "Discard" and len(gs.hand.cards) == 4
+    assert gs.right_btn.title.startswith("Discard") and len(gs.hand.cards) == 4
 
 
 def test_mission7_zone_title_and_pilgrim_banish_pick_overlay(app):
-    from app.screens import PickOverlay
+    from app.screens import CardPickOverlay
     from helpers import set_mission_enemy
     gs, g = _mission_attempt(app, 7)
     set_mission_enemy(g, "WLJH", hp=100)
@@ -1288,22 +1413,23 @@ def test_mission7_zone_title_and_pilgrim_banish_pick_overlay(app):
     set_hand(g, ["3H", "9S", "8S", "PIL4_1"])
     g.extra["pilgrim_deck"].remove("PIL4_1") if "PIL4_1" in g.extra["pilgrim_deck"] else None
     gs.refresh(after_action=False)
-    assert gs.zone.title == "Mission zone · 1 pilgrim, total 3 · %d in the pilgrim deck" % len(g.extra["pilgrim_deck"])
-    assert gs.hand.badges.get("PIL4_1") == "stuck" and gs.hand.views["PIL4_1"].dimmed
+    # one pilgrim in the zone's row, strength 3
+    assert _zone_ids(gs) == ["PIL3_1"] and g.rules.zone_strength(g) == 3
+    assert gs.hand.badges.get("PIL4_1") == "stuck" and gs.hand.views["PIL4_1"].shaded
     _tap_card(app, gs, "PIL4_1")
     assert gs.hand.selected == []                       # a locked card cannot be selected
     gs.hand.set_selection(["3H"])
-    assert "A pilgrim of the same strength may be banished first" in gs.message.text
+    assert _pv(gs)["decision_kind"] == "pilgrim_banish"   # a pilgrim of the same strength may be banished first
     _tap_button(app, "Play")
-    assert g.decision["kind"] == "pilgrim_banish" and isinstance(gs.overlay, PickOverlay)
+    assert g.decision["kind"] == "pilgrim_banish" and isinstance(gs.overlay, CardPickOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
     assert "A pilgrim matches" in texts
     assert ui.button(app, "Banish Pilgrim 3") and ui.button(app, "Keep the pilgrims")
     assert ui.render(app).size[0] > 0
     _tap_button(app, "Banish Pilgrim 3")
     assert g.mission_zone == [] and "PIL3_1" in g.banished and g.decision is None and gs.overlay is None
-    assert "Pilgrim 3 banished from the mission zone" in gs.message_text
-    assert gs.zone.title.startswith("Mission zone · 0 pilgrims, total 0")
+    assert "Solo banishes Pilgrim 3 from the mission zone (matched by 3♥)." in _logged(g)
+    assert _zone_ids(gs) == [] and not gs.zone.hidden and g.rules.zone_strength(g) == 0
 
 
 def test_mission9_pile_strip_rescue_flow_and_exact_kill_overlay(app):
@@ -1312,14 +1438,15 @@ def test_mission9_pile_strip_rescue_flow_and_exact_kill_overlay(app):
     from helpers import set_mission_enemy
     gs, g = _mission_attempt(app, 9)
     piles = g.extra["captured"]
-    assert not gs.zone.hidden and gs.zone.title == "Captured piles · 10 / 10 / 10"
+    # the zone's row shows the three captured piles' top cards (10 cards each)
+    assert not gs.zone.hidden and [len(p) for p in piles] == [10, 10, 10]
     assert [c.id for c in gs.zone.cards] == [p[0] for p in piles]
     set_mission_enemy(g, "TTQH")
     set_hand(g, ["9S", "4C", "3C", "5D", "6D"])          # pulls those cards out of the piles too
     tops = [p[0] for p in piles]
     sizes = [len(p) for p in piles]
     gs.refresh(after_action=False)
-    assert gs.zone.title == "Captured piles · %d / %d / %d" % tuple(sizes)
+    assert _zone_ids(gs) == tops                       # the piles' new tops
     gs.hand.set_selection(["9S"])
     _tap_button(app, "Play")
     assert g.phase == PHASE_SUFFER and g.pending_damage == 6
@@ -1337,23 +1464,27 @@ def test_mission9_pile_strip_rescue_flow_and_exact_kill_overlay(app):
     # then the hand: one card to banish
     assert gs.overlay is None and gs.pile_choice == 1 and [c.id for c in gs.hand.cards] == ["5D", "6D"]
     assert gs.right_btn.title == "Banish" and not gs.right_btn.enabled and gs.left_btn.title == "Back"
-    assert "Rescue %s from captured pile 2" % g.card(tops[1]).label() in gs.message.text
+    # rescuing pile 2's top: the cards not greyed are those the rules let go for pile 2
+    assert g.decision["kind"] == "pile_rescue" and piles[1][0] == tops[1]
+    allowed = set(a["card"] for a in g.legal_actions() if a["type"] == "pile_rescue" and int(a["pile"]) == 1)
+    assert allowed and set(cid for cid, v in gs.hand.views.items() if not v.shaded) == allowed
     _tap_button(app, "Back")
     assert isinstance(gs.overlay, PileRescueOverlay) and gs.pile_choice is None
     ui.tap(app, *ui.root_point(app, ui.button(app, labels[1])))
     _tap_card(app, gs, "5D")
-    assert gs.right_btn.enabled and "banishes 5♦" in gs.message.text
+    assert gs.right_btn.enabled
     _tap_button(app, "Banish")
     assert g.decision is None and g.banished[-1] == "5D" and g.discard[0] == tops[1] and len(piles[1]) == sizes[1] - 1
     assert gs.pile_choice is None and g.turn == 2
-    assert gs.zone.title == "Captured piles · %d / %d / %d" % (sizes[0], sizes[1] - 1, sizes[2])
-    assert "5♦ banished; %s rescued from pile 2" % g.card(tops[1]).label() in gs.message_text
+    assert [len(p) for p in piles] == [sizes[0], sizes[1] - 1, sizes[2]] and _zone_ids(gs) == [p[0] for p in piles if p]
+    assert ("Solo banishes 5♦ and rescues %s from captured pile 2 to the discard pile."
+            % g.card(tops[1]).label()) in _logged(g)
     # an exact kill: the pile-to-reserve overlay
     set_mission_enemy(g, "TTQD", hp=9)
     set_hand(g, ["9S", "2C"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["9S"])
-    assert "defeats it exactly" in gs.message.text
+    assert _pv(gs)["defeats"] and _pv(gs)["exact"] and _rows(gs)["Enemy health"] == "exact"
     _tap_button(app, "Play")
     assert g.decision["kind"] == "pile_to_reserve" and isinstance(gs.overlay, PileToReserveOverlay)
     tops = [p[0] for p in piles]
@@ -1361,7 +1492,7 @@ def test_mission9_pile_strip_rescue_flow_and_exact_kill_overlay(app):
     assert ui.button(app, "Leave the piles") and ui.render(app).size[0] > 0
     ui.tap(app, *ui.root_point(app, btn))
     assert g.decision is None and g.tavern[0] == tops[0] and g.enemies_defeated == 1 and gs.overlay is None
-    assert gs.zone.title == "Captured piles · %d / %d / %d" % (len(piles[0]), len(piles[1]), len(piles[2]))
+    assert _zone_ids(gs) == [p[0] for p in piles if p]   # pile 1's next card on top
 
 
 def _finished_campaign(app, names=("Solo",)):
@@ -1399,7 +1530,7 @@ def test_evergreen_screen_draw_redraw_options_mercenaries_start_and_continue(app
         ui.button(app, "Start")                        # nothing drawn yet
     assert ui.render(app).size[0] > 0
     # the two options of the rules card are switches, remembered in the save
-    switches = ui.find(app, lambda v: isinstance(v, ui.Switch))
+    switches = ui.find(app, lambda v: isinstance(v, Toggle))
     assert len(switches) == 2 and not switches[0].value
     switches[0].value = True
     switches[0].action(switches[0])
@@ -1439,7 +1570,7 @@ def test_evergreen_screen_draw_redraw_options_mercenaries_start_and_continue(app
     g = app.game
     assert g.config.rules_id == "evergreen" and app.in_campaign and store.has_attempt(camp.slot)
     assert any(x.startswith("M") and g.cards[x].has("mercenary") for x in g.cards) and len(g.discard) == 30
-    assert not gs.zone.hidden and gs.zone.title.startswith("Mission zone (the Shrine)")
+    assert not gs.zone.hidden and _zone_ids(gs) == g.mission_zone and g.rules.location_name(g) == "Shrine"
     assert camp.evergreen["attempts"] == 1 and ui.render(app).size[0] > 0
     # the rules card names the drawn setup, E in its corner
     from app.screens import PartyScreen, rules_card
@@ -1506,7 +1637,9 @@ def test_mission11_beast_hand_pick_and_mission12_banish_order_overlay(app):
     from app.screens import OrderOverlay
     from helpers import set_mission_enemy
     gs, g = _late_mission_attempt(app, 11)
-    assert not gs.zone.hidden and gs.zone.title.startswith("Beast deck · 3 face down · revealed: ")
+    # the zone's row holds the revealed beasts; three more lie face down in the beast deck
+    assert not gs.zone.hidden and len(g.extra["beast_deck"]) == 3
+    assert g.extra["beasts_out"] and _zone_ids(gs) == g.extra["beasts_out"]
     if g.phase == PHASE_DECIDE:
         gs.decide(greedy_policy(g))
     # a cleric beast at the next start of turn: the hand is shown with one card to discard
@@ -1528,16 +1661,17 @@ def test_mission11_beast_hand_pick_and_mission12_banish_order_overlay(app):
     _tap_button(app, "Discard")
     assert g.phase == PHASE_DECIDE and g.decision["kind"] == "beast_discard" and gs.overlay is None
     assert gs.right_btn.title == "Discard" and not gs.right_btn.enabled and gs.left_btn.title == "No pass" and not gs.left_btn.enabled
-    assert "cleric beast" in gs.message.text and [c.id for c in gs.hand.cards] == ["2C"]
-    assert gs.zone.title.startswith("Beast deck") and "Cleric" in gs.zone.title and ui.render(app).size[0] > 0
+    # the cleric beast (B♥) is out, in the zone's row
+    assert "B_H" in g.extra["beasts_out"] and [c.id for c in gs.hand.cards] == ["2C"]
+    assert "B_H" in _zone_ids(gs) and _zone_ids(gs) == g.extra["beasts_out"] and ui.render(app).size[0] > 0
     _tap_card(app, gs, "2C")
-    assert gs.right_btn.enabled and "discards 2♣" in gs.message.text
+    assert gs.right_btn.enabled
     _tap_button(app, "Discard")
     assert g.decision is None and g.discard[0] == "2C" and g.phase == PHASE_PLAY
-    assert "2♣ discarded" in gs.message_text
+    assert "Solo discards 2♣ (Cleric beast)." in _logged(g)
     # mission 12: the banish order is picked by tapping the zone cards in order
     gs, g = _late_mission_attempt(app, 12)
-    assert gs.zone.title == "Mission zone (empty)"
+    assert not gs.zone.hidden and _zone_ids(gs) == [] == g.mission_zone
     set_mission_enemy(g, "THQH", hp=9)
     for x in ("6D", "4H"):                             # neither is restored: both can be banished
         for pile in (g.tavern, g.discard, g.banished, g.players[0].hand):
@@ -1546,20 +1680,25 @@ def test_mission11_beast_hand_pick_and_mission12_banish_order_overlay(app):
     g.mission_zone = ["6D", "4H"]
     set_hand(g, ["9S", "AS"])
     gs.refresh(after_action=False)
-    assert gs.zone.title == "Mission zone · enemy strength +10 · immune: Bard"
+    # the zone's 6♦ + 4♥: the enemy's strength +10 (the attack card's mission line), immune
+    # to bards (an icon on the enemy's card)
+    assert _zone_ids(gs) == ["6D", "4H"] and g.rules.zone_strength(g) == 10
+    card = _attack_card(app, gs)
+    assert card[card.index("Mission") + 1] == "+10"
+    assert "D" not in g.enemy.suits and "D" in g.rules.immune_suits(g) and "D" in gs.enemy.card_view.center_icons
     gs.hand.set_selection(["9S"])
-    assert "defeats it exactly" in gs.message.text
+    assert _pv(gs)["defeats"] and _pv(gs)["exact"] and _rows(gs)["Enemy health"] == "exact"
     _tap_button(app, "Play")
     assert g.decision["kind"] == "banish_order" and isinstance(gs.overlay, OrderOverlay)
-    confirm = ui.button(app, "Confirm the order (0 of 2)")
-    assert not confirm.enabled and ui.render(app).size[0] > 0
+    assert _random_order_first(app) and ui.render(app).size[0] > 0
     ui.tap(app, *ui.root_point(app, gs.overlay.card_views["4H"]))
     assert gs.overlay.picked == ["4H"] and gs.overlay.card_views["4H"].badge == "1"
     ui.tap(app, *ui.root_point(app, gs.overlay.card_views["6D"]))
     assert gs.overlay.picked == ["4H", "6D"]
     _tap_button(app, "Confirm the order (2 of 2)")
     assert g.decision is None and g.banished[:3] == ["4H", "6D", "THQH"] and g.enemies_defeated == 1
-    assert "Mission zone banished, 6♦ on top" in gs.message_text and gs.overlay is None
+    assert ("Solo banishes the mission zone in the order 4♥, 6♦ (the enemy and the discard pile then go on top)."
+            in _logged(g) and gs.overlay is None)
 
 
 def test_evergreen_mother_solo_pick_overlay_and_two_player_hand_banish(app):
@@ -1578,7 +1717,7 @@ def test_evergreen_mother_solo_pick_overlay_and_two_player_hand_banish(app):
     set_discard(g, ["4C", "2C"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["7D"])
-    assert "Evergreen Mother" in gs.message.text
+    assert _pv(gs)["decision_kind"] == "mother_choice"   # the corrupted 7♦: the Evergreen Mother's banish first
     _tap_button(app, "Play")
     assert g.decision["kind"] == "mother_choice" and isinstance(gs.overlay, PickOverlay)
     texts = [v.text for v in ui.find(app, lambda v: isinstance(v, ui.Label))]
@@ -1586,7 +1725,7 @@ def test_evergreen_mother_solo_pick_overlay_and_two_player_hand_banish(app):
     assert ui.button(app, "Banish 4♣, top of the discard pile") and ui.button(app, "Banish the top card of the reserve deck")
     assert ui.render(app).size[0] > 0
     _tap_button(app, "Banish 4♣, top of the discard pile")
-    assert g.banished == ["4C"] and g.decision is None and "7♦ is corrupted: 4♣ banished from the discard pile" in gs.message_text
+    assert g.banished == ["4C"] and g.decision is None and "7♦ is corrupted: 4♣ banished from the discard pile" in _logged(g)
     # two players: the other player's hand, no pass
     app.new_campaign(2, ["Ana", "Ben"])
     camp = app.campaign
@@ -1609,10 +1748,11 @@ def test_evergreen_mother_solo_pick_overlay_and_two_player_hand_banish(app):
     assert [c.id for c in gs.hand.cards] == ["5C", "2C"] and gs.right_btn.title == "Banish" and not gs.right_btn.enabled
     assert gs.left_btn.title == "No pass" and not gs.left_btn.enabled
     _tap_card(app, gs, "2C")
-    assert gs.right_btn.enabled and "Ben banishes 2♣" in gs.message.text
+    # Ben's hand banishes for the Evergreen Mother (the Banish button, no caption)
+    assert gs.right_btn.enabled and g.decision["kind"] == "mother_banish" and g.deciding == 1 and gs.shown_player == 1
     _tap_button(app, "Banish")
     assert g.banished == ["2C"] and "2C" not in g.players[1].hand and "5C" in g.players[1].hand and g.decision is None
-    assert "Ben banishes 2♣ from hand (Evergreen Mother)" in gs.message_text
+    assert "7♦ is corrupted: Ben banishes 2♣ from hand (Evergreen Mother)." in _logged(g)
 
 
 # ---------------------------------------------------------------------------- the review's UI findings
@@ -1638,12 +1778,13 @@ def test_finding_2_ui_discards_one_card_at_a_time_in_the_tap_order(app):
     assert g.phase == PHASE_SUFFER and g.pending_damage == 11
     _tap_button(app, "Suggest")
     assert gs.hand.selected == ["AS", "10C"] and gs.right_btn.enabled   # the legal order: the 10 last
-    assert "Discard one at a time: the last card ends on top of the discard pile." in gs.message.text
+    assert gs.right_btn.title == "Discard 11/11"
     gs.hand.clear_selection()
-    for cid in ("10C", "8S", "AS"):                    # 18 before the ace: one card too many
+    for cid in ("10C", "8S", "AS"):                    # 18 covers it: the ace is greyed and stays out
         _tap_card(app, gs, cid)
-    assert gs.hand.selected == ["10C", "8S", "AS"]     # the grid keeps the tap order
-    assert not gs.right_btn.enabled and "covered before A♠" in gs.message.text
+    assert gs.hand.selected == ["10C", "8S"] and gs.hand.views["AS"].shaded and gs.right_btn.enabled
+    gs.hand.set_selection(["10C", "8S", "AS"])         # (a selection made some other way) one card too many
+    assert not gs.right_btn.enabled
     gs.hand.clear_selection()
     for cid in ("AS", "10C"):
         _tap_card(app, gs, cid)
@@ -1703,14 +1844,17 @@ def test_finding_21_open_hands_setting_reaches_campaign_and_evergreen_attempts(a
 
 
 def _zone_fits(gs):
-    from app import theme as T
+    """The zone's row (no title: its caption is gone) sits above the hand, the played cards
+    below it, and shows the zone's cards whole inside its frame, oldest first (all of them,
+    or the newest beside a card back holding the total)."""
     zone = gs.zone
-    w, h = ui.measure_string(zone.title, zone.width - 8, (T.FONT, 11))
-    assert h <= 2 * 14 + 1, (zone.title, h)            # two lines at most
-    th = zone.title_height()
-    assert th in (14, 28) and th + 0.5 >= h
-    for v in zone.subviews:                            # the cards sit below the title
-        assert v.y >= th and v.y + v.height <= zone.height + 0.5
+    assert not zone.hidden and zone.y + zone.height <= gs.hand.y + 0.5
+    assert gs.strip.y >= gs.hand.y + gs.hand.height - 0.5
+    shown = [v.card.id for v in zone.subviews]
+    assert shown == [c.id for c in zone.shown()] and shown == _zone_ids(gs)[len(_zone_ids(gs)) - len(shown):]
+    assert len(shown) == len(zone.cards) or zone.overflows()
+    for v in zone.subviews:
+        assert v.x >= 0 and v.x + v.width <= zone.width + 0.5 and v.y >= 0 and v.y + v.height <= zone.height + 0.5
 
 
 def test_finding_23_long_zone_captions_fit_two_lines_above_the_cards(app):
@@ -1728,7 +1872,11 @@ def test_finding_23_long_zone_captions_fit_two_lines_above_the_cards(app):
         _pull(g, x)
     g.mission_zone = ["4H", "3S", "2D", "6C"]
     gs.refresh(after_action=False)
-    assert gs.zone.title == "Mission zone · immune: Cleric, Paladin, Bard, Warrior"
+    # the four zone cards in the row; the enemy (a mage) is immune to their four classes too,
+    # every one an icon on its card
+    assert _zone_ids(gs) == ["4H", "3S", "2D", "6C"]
+    assert [s_ for s_ in g.rules.immune_suits(g) if s_ not in g.enemy.suits] == ["H", "S", "D", "C"]
+    assert list(gs.enemy.card_view.center_icons) == list(g.rules.immune_suits(g))
     _zone_fits(gs)
     assert ui.render(app).size[0] > 0
     # mission 11: four beasts out and no reveal next turn
@@ -1737,7 +1885,8 @@ def test_finding_23_long_zone_captions_fit_two_lines_above_the_cards(app):
     g.extra["beast_deck"] = []
     g.extra["skip_beast"] = True
     gs.refresh(after_action=False)
-    assert gs.zone.title.startswith("Beast deck · 0 face down · revealed: ") and gs.zone.title.endswith("no reveal next turn")
+    # every beast out, in the zone's row (the deck is empty)
+    assert g.extra["beast_deck"] == [] and len(g.extra["beasts_out"]) == 4 and _zone_ids(gs) == g.extra["beasts_out"]
     _zone_fits(gs)
     assert ui.render(app).size[0] > 0
     # mission 12: strength, four classes, no card next turn
@@ -1749,7 +1898,13 @@ def test_finding_23_long_zone_captions_fit_two_lines_above_the_cards(app):
     g.mission_zone = list(zone)
     g.extra["skip_zone"] = True
     gs.refresh(after_action=False)
-    assert "enemy strength +" in gs.zone.title and "immune: " in gs.zone.title and gs.zone.title.endswith("no card next turn")
+    # the zone's cards add to the enemy's strength (the attack card's mission line) and make it
+    # immune to their classes (icons on its card)
+    assert _zone_ids(gs) == zone and g.rules.zone_strength(g) > 0
+    card = _attack_card(app, gs)
+    assert card[card.index("Mission") + 1] == "+%d" % g.rules.attack_bonus(g) and g.rules.attack_bonus(g) > 0
+    assert [s_ for s_ in g.rules.immune_suits(g) if s_ not in g.enemy.suits] == ["C", "D", "S"]
+    assert list(gs.enemy.card_view.center_icons) == list(g.rules.immune_suits(g))
     _zone_fits(gs)
     assert ui.render(app).size[0] > 0
 
@@ -1768,7 +1923,7 @@ def _drawn(monkeypatch, view):
     return calls
 
 
-def test_finding_24_enemy_panel_wraps_a_long_immunity_line_above_the_castle_count(app, monkeypatch):
+def test_finding_24_a_long_immunity_shows_every_class_on_the_enemy_and_in_its_card(app, monkeypatch):
     from helpers import _pull
     app.new_campaign(1, ["Solo"])
     camp = app.campaign
@@ -1781,15 +1936,17 @@ def test_finding_24_enemy_panel_wraps_a_long_immunity_line_above_the_castle_coun
     g.mission_zone = ["4H", "3S", "2D", "6C"]
     gs.refresh(after_action=False)
     assert len(g.rules.immune_suits(g)) == 5
-    calls = _drawn(monkeypatch, app)
-    imm = [c for c in calls if str(c[0]).startswith("Immune to ")][0]
-    castle = [c for c in calls if "more in the castle" in str(c[0])][0]
-    text, (x, y, w, h), font = imm
-    tw, th = ui.measure_string(text, w, font)
-    assert th <= h + 0.5 and th > 20                   # two lines, all of it inside its rect
-    assert y + h <= castle[1][1]                        # the castle count below it, no overlap
-    assert castle[1][1] + castle[1][3] <= gs.enemy.height
-    assert font[1] < 13                                 # a smaller font for the long line
+    # the enemy's card in the header shows all five classes under its letter
+    assert list(gs.enemy.card_view.center_icons) == list(g.rules.immune_suits(g))
+    assert ui.render(app).size[0] > 0
+    # no enemy card in words any more: a tap on the enemy does nothing; the castle's count is
+    # on its pile
+    from app.screens import CardPopup
+    ui.tap(app, *ui.root_point(app, gs.enemy))
+    assert gs.overlay is None and not [v for v in gs.app.subviews if isinstance(v, CardPopup)]
+    assert not any("Immune to " in t for t in _texts(app))
+    assert gs.pile_views["castle"].count == len(g.castle) > 0 and not gs.pile_views["castle"].hidden
+    _assert_nothing_cut(app)
 
 
 def test_finding_25_overlay_instructions_are_never_cut_short(app):
@@ -1880,7 +2037,7 @@ def test_finding_26_button_titles_fit_their_buttons(app):
     for title in ("Bottom: 10♥", "Top: 10♥", "Banish: 10♥", "Hand: 10♥"):
         assert ui.measure_string(title, 0, bold(13))[0] <= (300 - 8) / 2.0, title
     # Choose Your Poison: the action bar's skip button shrinks its title to fit (115pt wide)
-    from app.screens import PickOverlay, RestoredArrowsOverlay
+    from app.screens import CardPickOverlay, RestoredArrowsOverlay
     from helpers import _pull
     app.new_campaign(1, ["Solo"])
     camp = app.campaign
@@ -1909,7 +2066,10 @@ def test_finding_26_button_titles_fit_their_buttons(app):
     _titles_fit(app)
     g.decision = {"kind": "precision_strike", "player": 0, "resume": "defeat", "exact": True}
     gs.refresh(after_action=False)
-    assert isinstance(gs.overlay, PickOverlay) and ui.button(app, "Take top of discard (10♥)")
+    assert isinstance(gs.overlay, CardPickOverlay) and gs.overlay.card_views["10H"].badge == "discard"
+    if len(gs.overlay.card_views) > 1:
+        ui.tap(app, *ui.root_point(app, gs.overlay.card_views["10H"]))
+    assert ui.button(app, "Take top of discard (10♥)")
     _titles_fit(app)
 
 
@@ -1925,13 +2085,14 @@ def test_finding_27_status_line_keeps_the_jester_count_and_mission10_shows_the_n
     assert "Jesters 2" in text and ui.measure_string(text, 0, (T.FONT, 13))[0] <= gs.status.width
     assert not ui.label_truncated(gs.status)
     assert status_text(g, 1000) .startswith("Turn ")      # with room, the turn is shown
-    # mission 10: the next enemy of the face-up deck is in the enemy panel
+    # mission 10: the next enemy of the face-up deck lies face up on the castle pile (the
+    # enemy's card in words is gone)
     gs, g = _late_mission_attempt(app, 10)
     gs.refresh(after_action=False)
     assert "next:" not in gs.status.text
-    calls = _drawn(monkeypatch, app)
-    castle = [c for c in calls if "more in the castle" in str(c[0])][0]
-    assert "next: %s" % g.card(g.castle[0]).label() in castle[0]
+    castle = gs.pile_views["castle"]
+    assert g.castle and castle.top is not None and castle.top.id == g.castle[0] and castle.count == len(g.castle)
+    assert castle.top_view is not None and castle.top_view.card.id == g.castle[0]
 
 
 def test_finding_28_azure_emblem_place_never_offers_a_locked_pilgrim(app):
@@ -1951,7 +2112,7 @@ def test_finding_28_azure_emblem_place_never_offers_a_locked_pilgrim(app):
     assert g.decision["kind"] == "emblem_place" and g.deciding == 1
     _tap_button(app, "Show my hand")
     assert gs.right_btn.title == "Place"
-    assert not gs.hand.selectable(g.card(pilgrim)) and gs.hand.views[pilgrim].dimmed
+    assert not gs.hand.selectable(g.card(pilgrim)) and gs.hand.views[pilgrim].shaded
     _tap_card(app, gs, pilgrim)
     assert gs.hand.selected == [] and not gs.right_btn.enabled
     _tap_card(app, gs, "7C")
@@ -1973,7 +2134,7 @@ def test_finding_29_flute_cards_are_not_selectable_while_suffering(app):
     gs.hand.set_selection(["6C"])
     _tap_button(app, "Play")
     assert g.phase == PHASE_SUFFER and "3C" in [c.id for c in gs.hand.cards]      # shown, badged "flute"
-    assert not gs.hand.selectable(g.card("3C")) and gs.hand.views["3C"].dimmed
+    assert not gs.hand.selectable(g.card("3C")) and gs.hand.views["3C"].shaded
     _tap_card(app, gs, "3C")
     assert "3C" not in gs.hand.selected
     gs.hand.set_selection(["3C", "8S"])
@@ -2016,7 +2177,8 @@ def test_finding_17_ui_declarations_use_pick_buttons(app):
     set_hand(g, ["MA_1", "4D", "9S", "M25C"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["MA_1", "4D"])
-    assert "Wild Animal: you declare its class" in gs.message.text
+    # the Wild Animal's class is declared after the play: the forecast assumes one, its numbers end in "?"
+    assert _pv(gs)["decision_kind"] == "declare_class" and _rows(gs)["Attack"].endswith("?")
     _tap_button(app, "Play")
     assert g.decision["kind"] == "declare_class" and isinstance(gs.overlay, DeclareOverlay)
     titles = [b.title for b in ui.find(gs.overlay, lambda v: isinstance(v, ui.Button))]
@@ -2026,7 +2188,8 @@ def test_finding_17_ui_declarations_use_pick_buttons(app):
     _assert_nothing_cut(gs.overlay)
     assert ui.render(app).size[0] > 0
     _tap_button(app, "♠ Paladin")
-    assert g.decision is None and g.plays[-1].suits == ("D", "S") and "Wild Animal is a Paladin" in gs.message_text
+    assert g.decision is None and g.plays[-1].suits == ("D", "S")
+    assert "Solo declares Wild Animal a Paladin." in _logged(g)
     # a 2/5 alone
     for play in g.plays:
         g.discard.extend(play.card_ids)

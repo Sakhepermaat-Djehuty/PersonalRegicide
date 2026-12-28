@@ -12,6 +12,7 @@ import fakeui  # noqa: E402
 
 fakeui.install()
 import ui  # noqa: E402
+from app.widgets import Segments, Toggle  # noqa: E402
 
 from app import theme as T  # noqa: E402
 from app import widgets  # noqa: E402
@@ -139,7 +140,7 @@ def test_relics_are_explained_in_rewards_on_the_rules_card_and_in_the_deck_list(
     body = [v for v in labels if v.text == relic_text("flute", 1)][0]
     assert icon.y < name.y and name.text_color == T.CARD_INK and "Relic · solo side" in _texts(face)
     assert body.superview.y > name.y + name.height
-    assert face.edge == RELICS["flute"]["color"] and ui.render(app).size[0] > 0
+    assert face.edge == T.ACCENT and ui.render(app).size[0] > 0         # (no relic colours in this look)
     _tap(app, "Close")
     assert not ui.find(app, lambda v: isinstance(v, CardPopup))
     # a tap beside the card closes it too
@@ -540,15 +541,15 @@ def test_the_piles_show_the_discard_and_banished_piles_in_order_and_the_reserve_
     from app.screens import PilesOverlay, deck_list_key
     gs, g = _piles_game(app)
     before = json.dumps(g.to_dict(), sort_keys=True)
-    # a tap on the status line opens the piles, the discard pile first
-    ui.tap(app, *ui.root_point(app, gs.piles_btn))
+    # a tap on the discard pile on the table opens it
+    ui.tap(app, *ui.root_point(app, gs.pile_views["discard"]))
     ov = gs.overlay
     assert isinstance(ov, PilesOverlay) and ov.pile == "discard"
-    seg = ui.find(ov, lambda v: isinstance(v, ui.SegmentedControl))[0]
-    assert seg.segments == ["Discard %d" % len(g.discard), "Reserve %d" % len(g.tavern), "Banished 3"]
+    seg = ui.find(ov, lambda v: isinstance(v, Segments))[0]
+    assert seg.segments == ["Castle", "Reserve", "Discard", "Banished"]
     shown = [v.card.id for v in sorted(ov.card_views.values(), key=lambda v: (v.y, v.x))]
     assert shown == g.discard and ov.card_views[g.discard[0]].badge == "top"
-    assert "In order, the top card first." in _texts(ov) and ui.render(app).size[0] > 0
+    assert "%d cards in order, the top card first." % len(g.discard) in _texts(ov) and ui.render(app).size[0] > 0
     assert not any(ui.label_truncated(v) for v in ui.find(ov, lambda v: isinstance(v, ui.Label)))
     height = ov.panel.frame[3]
     # the reserve: every card, sorted like the deck list (class, then strength), not in the deck's order
@@ -567,7 +568,7 @@ def test_the_piles_show_the_discard_and_banished_piles_in_order_and_the_reserve_
     g.tavern[:] = order
     assert ov.panel.frame[3] == height                     # switching piles does not move the panel
     # the banished pile, the top (last banished) first
-    seg.selected_index = 2
+    seg.selected_index = 3
     seg.action(seg)
     shown = [v.card.id for v in sorted(ov.card_views.values(), key=lambda v: (v.y, v.x))]
     assert shown == list(reversed(g.banished)) and ov.card_views[g.banished[-1]].badge == "top"
@@ -605,10 +606,11 @@ def test_the_piles_during_a_decision_and_in_the_base_game(app):
     app.start_game(GameConfig(players=1), seed=3)
     gs = app.current
     assert isinstance(gs, GameScreen)
-    ui.tap(app, *ui.root_point(app, gs.piles_btn))
-    seg = ui.find(gs.overlay, lambda v: isinstance(v, ui.SegmentedControl))[0]
-    assert seg.segments == ["Discard 0", "Tavern %d" % len(app.game.tavern)] and gs.overlay.pile == "reserve"
-    seg.selected_index = 0
+    assert gs.pile_views["banished"].hidden and gs.pile_views["reserve"].label == "Tavern"
+    ui.tap(app, *ui.root_point(app, gs.pile_views["reserve"]))
+    seg = ui.find(gs.overlay, lambda v: isinstance(v, Segments))[0]
+    assert seg.segments == ["Castle", "Tavern", "Discard"] and gs.overlay.pile == "reserve"
+    seg.selected_index = 2
     seg.action(seg)
     assert "The discard pile is empty." in _texts(gs.overlay)
 
@@ -652,6 +654,7 @@ def test_choice_boxes_offer_hold_to_view_the_game(app):
     ov.layout()
     assert not ov.peeking and all(not v.hidden for v in ov.panel.subviews)
     # the choice still works
+    ui.tap(app, *ui.root_point(app, ov.card_views["4C"]))
     _tap(app, "Add 4♣ to the attack")
     assert g.decision is None or g.decision["kind"] != "mage_peek"
     # a choice box without a Game menu button gets its own row; menus and information do not
@@ -670,11 +673,17 @@ def test_back_from_the_piles_keeps_the_selection_and_the_choice_in_progress(app)
     # the bare table: the cards selected (and their order) are still selected after Back
     gs.hand.set_selection([g.players[0].hand[2], g.players[0].hand[0]])
     picked = list(gs.hand.selected)
-    message = gs.message.text
-    ui.tap(app, *ui.root_point(app, gs.piles_btn))
+
+    def table():
+        # what the table shows for the selection: the greyed cards, the buttons, the projection
+        return (sorted(c for c, v in gs.hand.views.items() if v.shaded),
+                [(b.title, b.enabled, b.hidden) for b in (gs.left_btn, gs.mid_btn, gs.right_btn)],
+                gs.enemy.projection, gs.enemy.warn)
+    shown = table()
+    ui.tap(app, *ui.root_point(app, gs.pile_views["discard"]))
     assert isinstance(gs.overlay, PilesOverlay)
     _tap(app, "Back")
-    assert gs.overlay is None and gs.hand.selected == picked and gs.message.text == message
+    assert gs.overlay is None and gs.hand.selected == picked and table() == shown
     # the same through the menu, and the menu's Resume
     _tap(app, "Menu")
     _tap(app, "Discard and reserve piles")
@@ -691,6 +700,7 @@ def test_back_from_the_piles_keeps_the_selection_and_the_choice_in_progress(app)
     gs.refresh(after_action=False)
     gs.hand.set_selection(["3M"])
     _tap(app, "Play")
+    ui.tap(app, *ui.root_point(app, gs.overlay.card_views["4C"]))
     _tap(app, "Add 4♣ to the attack")
     box = gs.overlay
     assert isinstance(box, OrderOverlay)
@@ -718,8 +728,9 @@ def test_with_hidden_hands_the_reserve_is_shown_with_the_other_hands(app):
     gs._show_piles("reserve")
     ov = gs.overlay
     other = [c for i, p in enumerate(g.players) if i != me for c in p.hand]
-    seg = ui.find(ov, lambda v: isinstance(v, ui.SegmentedControl))[0]
-    assert seg.segments[1] == "Unseen %d" % (len(g.tavern) + len(other))
+    seg = ui.find(ov, lambda v: isinstance(v, Segments))[0]
+    assert seg.segments[1] == "Unseen"
+    assert any(t.startswith("%d cards you have not seen" % (len(g.tavern) + len(other))) for t in _texts(ov))
     # the reserve and the other hand, mixed and sorted: no telling which card is where
     assert sorted(ov.card_views) == sorted(list(g.tavern) + other)
     assert any("the other players' hands together" in t for t in _texts(ov))
@@ -729,7 +740,7 @@ def test_with_hidden_hands_the_reserve_is_shown_with_the_other_hands(app):
     gs, g = app.current, app.game
     gs._show_piles("reserve")
     assert sorted(gs.overlay.card_views) == sorted(g.tavern)
-    assert ui.find(gs.overlay, lambda v: isinstance(v, ui.SegmentedControl))[0].segments[1] == "Tavern %d" % len(g.tavern)
+    assert ui.find(gs.overlay, lambda v: isinstance(v, Segments))[0].segments[1] == "Tavern"
 
 
 
@@ -752,13 +763,16 @@ def test_the_table_under_a_choice_box_is_current_and_public(app):
     _tap(app, "Play")
     _tap(app, "Show my hand")
     gs.hand.set_selection(["3D", "3H"])            # Ben thinks about adding, then passes
-    assert "3♦" in gs.message.text
+    assert g.decision["kind"] == "flute_add" and g.deciding == 1
+    pv = gs.enemy.projection                       # Ana's 3♣ with Ben's 3♦ 3♥
+    assert pv["kind"] == "flute_add" and pv["attack"] == 9
     _tap(app, "Pass")
     ov = gs.overlay
     assert isinstance(ov, DecisionOverlay) and g.deciding == 2
     ov.peek_btn.touch_began(None)
     # under the box: no hand, no trace of Ben's selection, nothing to tap
-    assert gs.hand.cards == [] and "3♦" not in gs.message.text and "3♥" not in gs.message.text
+    assert gs.hand.cards == [] and gs.hand.selected == [] and not gs.hand.warned
+    assert gs.enemy.projection is None and not gs.enemy.warn and gs.enemy.paying is None
     assert not gs.left_btn.enabled and not gs.mid_btn.enabled and not gs.right_btn.enabled
     ov.peek_btn.touch_ended(None)
 
@@ -800,14 +814,15 @@ def test_the_table_under_a_choice_box_is_current_and_public(app):
     set_tavern_top(g, ["4C", "10H", "2D"])
     gs.refresh(after_action=False)
     gs.hand.set_selection(["3M"])
+    assert gs.enemy.projection["mage_peeks"] == [3]      # the forecast made before the play
     _tap(app, "Play")
     assert isinstance(gs.overlay, MagePeekOverlay)
     assert sorted(c.id for c in gs.hand.cards) == ["8S", "9S"] and gs.hand.selected == []
-    assert "reveals 3 cards" not in gs.message.text      # not the forecast made before the play
+    assert gs.enemy.projection is None and not gs.enemy.warn     # not left on the table
 
 
 def test_tall_choice_boxes_scroll_their_options_and_keep_the_hold_button_on_screen(app):
-    from app.screens import ChanterDeclareOverlay, PickOverlay
+    from app.screens import PickOverlay
     ui.set_screen_size(320, 568)
     try:
         app.frame = (0, 0, 320, 568)
@@ -816,7 +831,7 @@ def test_tall_choice_boxes_scroll_their_options_and_keep_the_hold_button_on_scre
         g.decision = {"kind": "chanter_declare", "player": 0, "max": len(g.tavern), "play_index": 0}
         from regicide.engine import PHASE_DECIDE
         g.phase = PHASE_DECIDE
-        ov = ChanterDeclareOverlay(gs)
+        ov = PickOverlay(gs)          # a long list of options (the Chanter itself has a stepper now)
         gs._show_overlay(ov)
         assert ov.panel.y + ov.panel.height <= gs.height + 1          # the box fits on the screen
         scrolls = [v for v in ov.panel.subviews if isinstance(v, ui.ScrollView)]
@@ -843,12 +858,12 @@ def test_review_recheck_toast_class_box_scroll_cut_and_the_game_log(app):
     # the solo Jester attack's class box: the selection and its forecast are gone under it
     gs.refresh(after_action=False)
     gs.hand.set_selection([g.players[0].hand[0]])
-    forecast = gs.message.text
+    assert gs.enemy.projection["ok"] and gs.right_btn.enabled
     _tap(app, gs.mid_btn.title)
     assert isinstance(gs.overlay, ClassChoiceOverlay)
-    assert gs.hand.selected == [] and gs.message.text != forecast and not gs.right_btn.enabled
+    assert gs.hand.selected == [] and gs.enemy.projection is None and not gs.enemy.warn and not gs.right_btn.enabled
     # every scrolled grid of options ends halfway through a button
-    from app.screens import ChanterDeclareOverlay
+    from app.screens import PickOverlay
     from regicide.engine import PHASE_DECIDE
     for w, h in ((320, 568), (375, 667), (390, 844), (430, 932)):
         app.frame = (0, 0, w, h)
@@ -858,7 +873,7 @@ def test_review_recheck_toast_class_box_scroll_cut_and_the_game_log(app):
         g.tavern.extend([c for c in list(g.discard)])
         g.decision = {"kind": "chanter_declare", "player": 0, "max": len(g.tavern), "play_index": 0}
         g.phase = PHASE_DECIDE
-        ov = ChanterDeclareOverlay(gs)
+        ov = PickOverlay(gs)
         gs._show_overlay(ov)
         for sv in [v for v in ov.panel.subviews if isinstance(v, ui.ScrollView)]:
             bh, gap = 40, 8
@@ -937,11 +952,12 @@ def test_the_classic_faces_setting(app, tmp_path):
     from app import store
     from app.screens import App, SettingsScreen
     app.show(SettingsScreen(app))
-    sw = [v for v in ui.find(app, lambda v: isinstance(v, ui.Switch))]
+    sw = [v for v in ui.find(app, lambda v: isinstance(v, Toggle))]
     labels = _texts(app)
     i = [n for n, t in enumerate(labels) if t.startswith("Classic card faces")]
     assert i and not app.settings.get("classic_faces")
-    switch = sw[-1]
+    row = [v for v in ui.find(app, lambda v: isinstance(v, ui.Label) and v.text.startswith("Classic card faces"))][0]
+    switch = [v for v in sw if abs(v.y - (row.y + 6)) < 1][0]
     switch.value = True
     switch.action(switch)
     try:
@@ -1003,7 +1019,7 @@ def test_a_tap_redraws_only_the_cards_that_change():
     assert redrawn == []                                   # nothing changed: nothing redrawn
     grid.selectable = lambda c: c.id != "3H"
     grid.refresh_dim()
-    assert redrawn == ["3H"] and grid.views["3H"].dimmed
+    assert redrawn == ["3H"] and grid.views["3H"].shaded
 
 
 def test_the_test_ui_gstate_restores_the_colour_too():

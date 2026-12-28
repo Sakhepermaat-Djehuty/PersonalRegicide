@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 import random
-from typing import Callable, Dict, List, Optional
+import re
+from typing import Callable, Dict, List, Optional, Sequence
 
 import ui
 
@@ -20,13 +22,19 @@ from regicide.rules import GameConfig
 
 from . import store
 from . import theme as T
-from .widgets import (CardStrip, CardView, EnemyPanel, HandGrid, fit_label, fit_title, make_button, make_label,
+from . import veil
+from .widgets import (CardStrip, CardView, CountStepper, HandGrid, PileView, Segments, TableHeader, TableStrip, Toggle, fit_label, fit_title, make_button, make_label,
                       set_enabled, text_size)
 
 VERSION = "alpha 5.1"
 
 # Relic ids (campaign saves, ``game.extra["relics"]``) -> names and card texts.
 from regicide.campaign.relics import relic_name, relic_text  # noqa: E402
+
+
+def num(v) -> str:
+    """A forecast's number, or "?" where it hangs on a card still face down."""
+    return "?" if v is None else "%d" % v
 
 
 def suit_name(game: Game, s: str) -> str:
@@ -99,19 +107,48 @@ def zone_caption(g: Game) -> tuple:
 
 
 def status_text(g: Game, width: float, size: int = 13) -> str:
-    """The status line: Turn · Reserve · Discard · Banished · Jesters, as much as fits in
-    ``width``: the turn number goes first, then the banished count; the solo Jester count
-    (shown nowhere else) stays."""
+    """The status line: the turn and, solo, the Jester powers left (shown nowhere else); in
+    pass and play whose turn it is. The piles on the table show their own counts."""
+    parts = ["Turn %d" % g.turn]
+    parts.append(("Jesters %d" % g.solo_jesters) if g.n_players == 1 else g.active_player.name)
+    text = " · ".join(parts)
+    return text if text_size(text, 0, size)[0] <= width else parts[1]
+
+
+# The table's two rows of cards
+MISSION_ZONE = "Mission Zone"
+PLAY_ZONE = "Play Zone"
+
+# The piles on the table, left to right, and their names (the base game's reserve deck is
+# the tavern deck)
+PILE_ORDER = ("castle", "reserve", "discard", "banished")
+PILE_LABELS = {"castle": "Castle", "reserve": "Reserve", "discard": "Discard", "banished": "Banished"}
+
+
+def enemy_deck(g: Game) -> List[str]:
+    """Every enemy of this game, the one faced and the defeated ones included: a Legacy
+    mission's enemy deck as set up, the base game's twelve royals (an older save without
+    the setup: every card with an enemy's health). Sorted Jacks, Queens, Kings, then by
+    health and class."""
     legacy = bool(getattr(g.rules, "legacy", False))
-    turn = "Turn %d" % g.turn
-    core = ["%s %d" % ("Reserve" if legacy else "Tavern", len(g.tavern)), "Discard %d" % len(g.discard)]
-    banished = ["Banished %d" % len(g.banished)] if g.banished else []
-    jesters = ["Jesters %d" % g.solo_jesters] if g.n_players == 1 else []
-    for parts in ([turn] + core + banished + jesters, core + banished + jesters, core + jesters):
-        text = " · ".join(parts)
-        if text_size(text, 0, size)[0] <= width:
-            return text
-    return " · ".join(core + jesters)
+    ids = set(g.castle) | (set([g.enemy.card_id]) if g.enemy is not None else set())
+    setup = [str(e.get("id")) for e in (g.config.extra or {}).get("castle", []) if isinstance(e, dict)]
+    if legacy and setup:
+        # the mission's enemy deck as it was set up (not the Evergreen Forest's experiments,
+        # enemy cards that only feed the mission zone)
+        ids |= set(c for c in setup if c in g.cards)
+    else:
+        for cid, c in g.cards.items():
+            if c.health > 0 or (not legacy and c.rank in ("J", "Q", "K")):
+                ids.add(cid)
+    tier = {"J": 0, "Q": 1, "K": 2}
+    suits = "".join(BASIC_SUITS)
+
+    def key(cid: str) -> tuple:
+        c = g.card(cid)
+        first = c.suits[0] if c.suits else "Z"
+        return (tier.get(c.rank, 3), g.rules.enemy_stats(g, c)[1], suits.find(first) if first in suits else 9, cid)
+    return sorted(ids, key=key)
 
 
 # ============================================================================ base
@@ -145,17 +182,29 @@ class Screen(ui.View):
         self.app = app
         self.background_color = T.BG
 
+    def draw(self) -> None:
+        # the fog drifting behind everything (drawn, not a subview: screens clear their
+        # subviews when they lay themselves out)
+        veil.draw_fog(0, 0, self.width, self.height, "fog.jpg")
+
     def on_show(self) -> None:
         pass
+
+    def music_slot(self) -> Optional[str]:
+        """The music this screen plays ("menu", "jack", "queen", "king" or None)."""
+        return "menu"
 
     def layout(self) -> None:
         pass
 
 
 def apply_face_style(settings: dict) -> None:
-    """Card faces follow the "classic_faces" setting (see ``widgets.FACE_STYLE``)."""
-    from . import widgets
+    """Card faces follow the "classic_faces" setting (see ``widgets.FACE_STYLE``), card backs
+    the "card_back" setting (``widgets.BACK_STYLE``)."""
+    from . import backs, widgets
     widgets.FACE_STYLE = "classic" if settings.get("classic_faces") else "simple"
+    back = str(settings.get("card_back", backs.DEFAULT))
+    widgets.BACK_STYLE = back if back in backs.STYLES else backs.DEFAULT
 
 
 class App(ui.View):
@@ -169,6 +218,10 @@ class App(ui.View):
         self.name = "PersonalRegicide"
         self.settings = store.load_settings()
         apply_face_style(self.settings)
+        from . import widgets
+        from .audio import Audio
+        self.audio = Audio(self.settings, delay=ui.delay)
+        widgets.TAP_SOUND = lambda: self.audio.effect("button")
         self.game: Optional[Game] = None
         self.undo_stack: List[dict] = []
         self.current: Optional[Screen] = None
@@ -179,8 +232,9 @@ class App(ui.View):
         self.in_campaign = False
 
     def show(self, screen: Screen) -> None:
+        from .info_view import InfoQueue
         for v in list(self.subviews):
-            if isinstance(v, CardPopup):      # a pop-up belongs to the screen being left
+            if isinstance(v, (CardPopup, InfoQueue)):      # a pop-up belongs to the screen being left
                 self.remove_subview(v)
         if self.current is not None:
             self.remove_subview(self.current)
@@ -190,17 +244,53 @@ class App(ui.View):
         self.add_subview(screen)
         screen.layout()
         screen.on_show()
+        self.audio.music(screen.music_slot())
 
     def layout(self) -> None:
+        if not getattr(self, "_dark", False):
+            # until the app sits under its view controller, try again at the next layout
+            self._dark = veil.force_dark(self)
         cur = getattr(self, "current", None)
         if cur is not None:
             T.apply_safe_area(self)
             cur.frame = (0, 0, self.width, self.height)
             cur.layout()
+            from .info_view import InfoQueue
             for v in list(self.subviews):
-                if isinstance(v, CardPopup):
+                if isinstance(v, (CardPopup, InfoQueue)):
                     v.frame = (0, 0, self.width, self.height)
                     v.layout()
+
+    def show_info(self, cards: list) -> None:
+        """Show info pop-ups over everything (a queue already showing takes them on)."""
+        if not cards:
+            return
+        from .info_view import InfoQueue
+        for v in self.subviews:
+            if isinstance(v, InfoQueue) and not v.closed:
+                v.extend(cards)
+                return
+        q = InfoQueue(cards, self.settings, play=self.audio.clip, stop=self.audio.stop,
+                      effect=self.audio.effect, frame=(0, 0, self.width, self.height))
+        self.add_subview(q)
+        q.layout()
+
+    def info_queue(self):
+        """The info pop-ups showing, if any."""
+        from .info_view import InfoQueue
+        for v in self.subviews:
+            if isinstance(v, InfoQueue) and not v.closed:
+                return v
+        return None
+
+    def _mission_start(self, screen: "GameScreen") -> None:
+        """A fresh game: its Battle start card (after the rules card) carries the
+        mission-start jingle; without that card the jingle plays now."""
+        from . import info
+        if info.row_on(self.settings, "battle_start"):
+            screen.info_start = True
+        else:
+            self.audio.effect("mission_start")
 
     # ------------------------------------------------------------- game flow
     def start_game(self, config: GameConfig, seed: Optional[int] = None) -> None:
@@ -208,7 +298,9 @@ class App(ui.View):
         self.game = Game.new(config, seed=seed)
         self.undo_stack = []
         self.autosave()
-        self.show(GameScreen(self))
+        screen = GameScreen(self)
+        self._mission_start(screen)
+        self.show(screen)
 
     def resume_game(self) -> bool:
         g = store.load_game()
@@ -257,6 +349,7 @@ class App(ui.View):
         self.autosave()
         screen = GameScreen(self)
         screen.rules_pending = self.rules_card_due()
+        self._mission_start(screen)
         self.show(screen)
 
     def rules_card_due(self) -> bool:
@@ -276,7 +369,9 @@ class App(ui.View):
         self.undo_stack = []
         self.save_campaign()
         self.autosave()
-        self.show(GameScreen(self))
+        screen = GameScreen(self)
+        self._mission_start(screen)
+        self.show(screen)
 
     def resume_attempt(self) -> bool:
         if self.campaign is None:
@@ -348,7 +443,9 @@ class App(ui.View):
         store.save_settings(self.settings)
 
     def will_close(self) -> None:
+        """Quit: the game is saved and the music stops with the app."""
         self.autosave()
+        self.audio.stop_music()
 
 
 # ============================================================================ menu
@@ -360,25 +457,27 @@ class MenuScreen(Screen):
             self.remove_subview(v)
         app = self.app
         w = self.width
-        y = T.TOP_INSET + 24
-        self.add_subview(make_label("REGICIDE", (0, y, w, 44), 36, True, T.ACCENT, ui.ALIGN_CENTER))
-        y += 46
-        self.add_subview(make_label("legacy · personal edition · %s" % VERSION, (0, y, w, 20), 13, False, T.MUTED, ui.ALIGN_CENTER))
-        y += 40
+        y = T.TOP_INSET + 4
+        logo = veil.LogoView(T.TEXT, frame=(0, y, w, 118))
+        logo.name = "logo"
+        self.add_subview(logo)
+        y += 118
+        sub = make_label("legacy · personal edition · %s" % VERSION, (0, y, w, 20), 13, False, T.MUTED, ui.ALIGN_CENTER)
+        sub.font = (T.FONT_ITALIC, 13)
+        self.add_subview(sub)
+        y += 34
         bw, bh, gap = min(300, w - 2 * T.MARGIN), 48, 12
         x = (w - bw) / 2
         items: List = []
         camp = app.campaign
-        if camp is not None and store.has_campaign(camp.slot):
+        going = camp is not None and store.has_campaign(camp.slot)
+        if going:
             items.append(("Continue: %s" % camp.name, lambda s: app.open_campaign(camp.slot), True))
+        # one lit tile: the way on (Continue, or New game when there is none)
         items += [
-            ("Load game", lambda s: app.show(LoadGameScreen(app)), bool(store.list_campaigns())),
-            ("New game", lambda s: app.show(NewGameScreen(app, 1, campaign=True)), True),
+            ("Load game", lambda s: app.show(LoadGameScreen(app)), False),
+            ("New game", lambda s: app.show(NewGameScreen(app, 1, campaign=True)), not going),
             ("Quick play (base Regicide)", lambda s: app.show(QuickPlayScreen(app)), False),
-            ("Lore", lambda s: app.show(LoreScreen(app, local=False)), False),
-            ("Settings", lambda s: app.show(SettingsScreen(app)), False),
-            ("Rules", lambda s: app.show(RulesScreen(app)), False),
-            ("Quit", lambda s: app.close(), False),
         ]
         for title, action, primary in items:
             b = make_button(title, action, (x, y, bw, bh), primary)
@@ -386,6 +485,19 @@ class MenuScreen(Screen):
                 set_enabled(b, False)
             self.add_subview(b)
             y += bh + gap
+        # the rest as plain lines of text, a scored rule between them
+        y += 4
+        rest = [("Lore", lambda s: app.show(LoreScreen(app, local=False))),
+                ("Settings", lambda s: app.show(SettingsScreen(app))),
+                ("Rules", lambda s: app.show(RulesScreen(app))),
+                ("Quit", lambda s: app.close())]
+        for i, (title, action) in enumerate(rest):
+            if i:
+                self.add_subview(veil.RoughRule(T.FRAME_QUIET, ("menu", i), frame=(x + bw * 0.2, y - 2, bw * 0.6, 3)))
+            b = make_button(title, action, (x, y, bw, 44), False)
+            veil.dress_button(b, False, True, bare=True)
+            self.add_subview(b)
+            y += 46
 
 
 class QuickPlayScreen(Screen):
@@ -413,8 +525,9 @@ class QuickPlayScreen(Screen):
             ("Pass and play (2–4)", lambda s: app.show(NewGameScreen(app, max(2, app.settings.get("last_players", 2)))), True),
             ("History", lambda s: app.show(HistoryScreen(app)), False),
         ]
-        for title, action, primary in items:
-            self.add_subview(make_button(title, action, (x, y, bw, bh), primary))
+        for i, (title, action, _primary) in enumerate(items):
+            # one lit tile: the first way on
+            self.add_subview(make_button(title, action, (x, y, bw, bh), i == 0))
             y += bh + gap
 
     def _continue(self, sender) -> None:
@@ -442,18 +555,19 @@ class LoadGameScreen(Screen):
         rows = store.list_campaigns()
         if not rows:
             sv.add_subview(make_label("No saved games yet.", (0, 0, w - 2 * m, 30), 14, False, T.MUTED))
-        for r in rows:
-            panel = ui.View(frame=(0, yy, w - 2 * m, 92))
-            panel.background_color = T.PANEL
-            panel.corner_radius = 10
+        for k, r in enumerate(rows):
+            panel = veil.Panel(seed=("load", r["slot"]), frame=(0, yy, w - 2 * m, 104))
             state = "complete" if r["finished"] else "mission %d%s" % (r["mission"], " · attempt in progress" if r["has_attempt"] else "")
-            panel.add_subview(make_label(r["name"], (12, 8, w - 2 * m - 24, 24), 17, True, T.TEXT))
-            panel.add_subview(make_label("%d player%s · %s · %s" % (r["players"], "" if r["players"] == 1 else "s", state, r["last_played"]),
-                                         (12, 32, w - 2 * m - 24, 20), 12, False, T.MUTED))
-            panel.add_subview(make_button("Open", (lambda slot: lambda s: app.open_campaign(slot))(r["slot"]), (12, 54, 110, 32), True, 14))
-            panel.add_subview(make_button("Delete", (lambda slot, name: lambda s: self._delete(slot, name))(r["slot"], r["name"]), (w - 2 * m - 12 - 90, 54, 90, 32), False, 14))
+            panel.add_subview(make_label(r["name"], (14, 16, w - 2 * m - 28, 24), 17, True, T.TEXT))
+            info_line = make_label("%d player%s · %s · %s" % (r["players"], "" if r["players"] == 1 else "s", state, r["last_played"]),
+                                   (14, 40, w - 2 * m - 28, 20), 12, False, T.MUTED)
+            info_line.font = (T.FONT_ITALIC, 12)
+            panel.add_subview(info_line)
+            # the most recent game (the list's first) is the lit one
+            panel.add_subview(make_button("Open", (lambda slot: lambda s: app.open_campaign(slot))(r["slot"]), (14, 62, 110, 32), k == 0, 14))
+            panel.add_subview(make_button("Delete", (lambda slot, name: lambda s: self._delete(slot, name))(r["slot"], r["name"]), (w - 2 * m - 14 - 90, 62, 90, 32), False, 14))
             sv.add_subview(panel)
-            yy += 100
+            yy += 112
         sv.content_size = (w - 2 * m, yy + 20)
         self.add_subview(sv)
 
@@ -491,14 +605,14 @@ class NewGameScreen(Screen):
         y += 56
         if self.campaign:
             self.add_subview(make_label("Game name", (m, y, 120, 36), 15, False, T.MUTED))
-            tf = ui.TextField(frame=(m + 120, y, w - 2 * m - 120, 36))
+            tf = ui.TextField()
             tf.text = self.game_name_field.text if self.game_name_field is not None else "Campaign %d" % (len(store.list_campaigns()) + 1)
             tf.font = (T.FONT, 16)
             self.game_name_field = tf
-            self.add_subview(tf)
+            self.add_subview(veil.field_box(tf, (m + 120, y, w - 2 * m - 120, 36)))
             y += 48
         self.add_subview(make_label("Players", (m, y, 120, 32), 16, True))
-        seg = ui.SegmentedControl(frame=(m + 120, y, w - 2 * m - 120, 32))
+        seg = Segments(frame=(m + 120, y, w - 2 * m - 120, 32))
         seg.segments = ["1", "2", "3", "4"]
         seg.selected_index = self.players - 1
         seg.action = self._players_changed
@@ -507,11 +621,11 @@ class NewGameScreen(Screen):
         names = self.app.settings.get("names", ["Player 1", "Player 2", "Player 3", "Player 4"])
         for i in range(self.players):
             self.add_subview(make_label("Name %d" % (i + 1), (m, y, 90, 36), 15, False, T.MUTED))
-            tf = ui.TextField(frame=(m + 90, y, w - 2 * m - 90, 36))
+            tf = ui.TextField()
             tf.text = names[i] if i < len(names) else "Player %d" % (i + 1)
             tf.font = (T.FONT, 16)
             self.name_fields.append(tf)
-            self.add_subview(tf)
+            self.add_subview(veil.field_box(tf, (m + 90, y, w - 2 * m - 90, 36)))
             y += 44
         y += 8
         hand = {1: 8, 2: 7, 3: 6, 4: 5}[self.players]
@@ -520,7 +634,7 @@ class NewGameScreen(Screen):
         y += 34
         if self.players > 1:
             self.add_subview(make_label("Open hands (one person plays every seat)", (m, y, w - 2 * m - 60, 32), 14, False, T.TEXT, lines=2))
-            sw = ui.Switch(frame=(w - m - 51, y, 51, 31))
+            sw = Toggle(frame=(w - m - 51, y, 51, 31))
             sw.value = bool(self.app.settings.get("open_hands", False))
             sw.action = self._open_hands
             self.add_subview(sw)
@@ -566,6 +680,56 @@ class NewGameScreen(Screen):
 
 
 # ============================================================================ game
+def _same_color(a, b) -> bool:
+    try:
+        ca, cb = ui.parse_color(a), ui.parse_color(b)
+    except Exception:
+        return a == b
+    return all(abs(float(x) - float(y)) < 0.002 for x, y in zip(ca, cb))
+
+
+class ButtonDraft(object):
+    """Stands in for an action-bar button while ``GameScreen._update_controls`` works out
+    its final title, state, colours, font and visibility; ``commit`` then sets on the real
+    button only what changed. Anything else (its frame, its width) goes straight through."""
+
+    KEYS = ("title", "enabled", "background_color", "tint_color", "hidden", "font")
+
+    def __init__(self, real) -> None:
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_vals", dict((k, getattr(real, k)) for k in self.KEYS))
+        object.__setattr__(self, "_set", set())
+
+    def __getattr__(self, name):
+        vals = object.__getattribute__(self, "_vals")
+        if name in vals:
+            return vals[name]
+        return getattr(object.__getattribute__(self, "_real"), name)
+
+    def __setattr__(self, name, value) -> None:
+        if name in ButtonDraft.KEYS:
+            self._vals[name] = value
+            self._set.add(name)
+        else:
+            setattr(self._real, name, value)
+
+    def commit(self, fonts: dict) -> None:
+        """Set what changed. A font reads back on iOS under the system's internal name, so
+        it is compared with the one set last (``fonts``, by button)."""
+        real = self._real
+        for k in self._set:
+            v = self._vals[k]
+            if k == "font":
+                if fonts.get(id(real)) != v:
+                    real.font = v
+                    fonts[id(real)] = v
+            elif k in ("background_color", "tint_color"):
+                if not _same_color(getattr(real, k), v):
+                    setattr(real, k, v)
+            elif getattr(real, k) != v:
+                setattr(real, k, v)
+
+
 class GameScreen(Screen):
     def __init__(self, app: "App", **kw) -> None:
         super().__init__(app, **kw)
@@ -578,32 +742,40 @@ class GameScreen(Screen):
         # the choice box that was up (its picks intact), or the bare table (its selection intact)
         self.return_overlay: Optional[ui.View] = None
         self.rules_pending = False   # show the mission's rules card before play starts
-        self.message_text = ""
+        self.info_start = False      # a fresh game: its Battle start pop-ups once the rules card is closed
         self.status = make_label("", (0, 0, 10, 10), 13, False, T.MUTED)
-        # a tap on the status line ("Reserve 54 · Discard 17") opens the piles
-        self.piles_btn = ui.Button(frame=(0, 0, 10, 10))
-        self.piles_btn.title = ""
-        self.piles_btn.background_color = None
-        self.piles_btn.action = lambda s: self._show_piles()
+        # the piles on the table, each a stack of cards with its count; a tap opens it
+        self.pile_views: Dict[str, PileView] = {}
+        for key in PILE_ORDER:
+            pv = PileView(PILE_LABELS[key])
+            pv.on_tap = (lambda k: lambda: self._show_piles(k))(key)
+            self.pile_views[key] = pv
         self.menu_btn = make_button("Menu", self._menu, (0, 0, 70, 30), False, 14)
-        self.enemy = EnemyPanel()
-        self.strip = CardStrip()
-        self.zone = CardStrip()
+        # the enemy large in the middle, its attack on the left and its health on the right
+        self.enemy = TableHeader()
+        self.enemy.on_attack = self._show_attack
+        self.button_fonts: Dict[int, tuple] = {}     # the font each action-bar button was given last
+        # the cards played against the enemy (under the hand) and the mission zone (above
+        # it): rows of cards under their names; a full row starts with a card back holding
+        # the total
+        self.strip = TableStrip(PLAY_ZONE)
+        self.strip.on_more = lambda: self._show_strip("played")
+        self.zone = TableStrip(MISSION_ZONE)
+        self.zone.on_more = lambda: self._show_strip("zone")
         self.zone.hidden = True
-        self.message = make_label("", (0, 0, 10, 10), 14, False, T.TEXT, ui.ALIGN_CENTER, lines=3)
         self.hand = HandGrid()
         self.hand.on_change = self._selection_changed
+        self.hand.on_card_tap = lambda picked: self.app.audio.effect("card_select" if picked else "card_deselect")
         self.left_btn = make_button("Yield", self._left, (0, 0, 10, 10), False)
         self.mid_btn = make_button("Jester", self._mid, (0, 0, 10, 10), False)
         self.right_btn = make_button("Play", self._right, (0, 0, 10, 10), True)
         self.special_btn = make_button("Relics", self._special, (0, 0, 10, 10), False, 13)
         self.special_btn.hidden = True
-        self.toast = make_label("", (0, 0, 10, 10), 13, True, T.BG, ui.ALIGN_CENTER)
-        self.toast.background_color = T.ACCENT
-        self.toast.corner_radius = 8
+        self.toast = veil.Toast(frame=(0, 0, 10, 10))
         self.toast.hidden = True
-        for v in (self.status, self.piles_btn, self.menu_btn, self.enemy, self.strip, self.zone, self.message, self.hand,
-                  self.left_btn, self.mid_btn, self.right_btn, self.special_btn, self.toast):
+        for v in [self.status, self.menu_btn, self.enemy] + list(self.pile_views.values()) + [
+                  self.strip, self.zone, self.hand,
+                  self.left_btn, self.mid_btn, self.right_btn, self.special_btn, self.toast]:
             self.add_subview(v)
 
     # ------------------------------------------------------------------ layout
@@ -614,28 +786,45 @@ class GameScreen(Screen):
         m = T.MARGIN
         y = T.TOP_INSET
         self.status.frame = (m, y, w - 2 * m - 80, 30)
-        self.piles_btn.frame = self.status.frame
-        self.menu_btn.frame = (w - m - 70, y, 70, 30)
-        y += 36
-        eh = 128
+        self.menu_btn.frame = (w - m - 70, y - 3, 70, 36)     # a 36pt target, centred on the status line
+        y += 34
+        # the header and the piles grow with the screen (their cards keep a playing card's
+        # proportions); a very short screen trims both for the hand's sake
+        tiny = h < 600
+        eh = max(88.0, h * 0.16) if tiny else max(112.0, min(190.0, h * 0.21))
         self.enemy.frame = (m, y, w - 2 * m, eh)
         y += eh + 6
-        self.strip.frame = (m, y, w - 2 * m - 90, 64)
-        self.special_btn.frame = (w - m - 84, y + 14, 84, 36)
-        y += 70
-        if not self.zone.hidden:
-            self.zone.frame = (m, y, w - 2 * m, 64)
-            y += 70
-        self.message.frame = (m, y, w - 2 * m, 56)
-        y += 60
+        # the piles in a row under the enemy, spread across the width
+        shown = [k for k in PILE_ORDER if not self.pile_views[k].hidden]
+        ph = (48.0 if tiny else max(56.0, min(86.0, h * 0.1))) + PileView.LABEL_H + 2
+        slot = (w - 2 * m) / float(max(1, len(shown)))
+        for i, k in enumerate(shown):
+            self.pile_views[k].frame = (m + i * slot, y, slot, ph)
+        y += ph + 6
         bar_h = 48
         bar_y = h - T.BOTTOM_INSET - bar_h
-        self.hand.frame = (m, y, w - 2 * m, max(120, bar_y - 10 - y))
+        full = w - 2 * m
+        # the rows of cards: a name over cards as tall as a small card, smaller on a short screen
+        label_h = 11.0 if tiny else TableStrip.LABEL_H
+        for row in (self.zone, self.strip):
+            row.label_h = label_h
+        strip_h = (56.0 if h >= 760 else 44.0 if h >= 600 else 34.0) + label_h
+        if not self.zone.hidden:
+            # the mission zone above the hand
+            self.zone.frame = (m, y, full, strip_h)
+            y += strip_h + 4
+        # the cards played against this enemy between the hand and the action bar
+        bottom = bar_y - 8 - strip_h - 4
+        self.strip.frame = (m, bottom + 4, full - (90 if not self.special_btn.hidden else 0), strip_h)
+        self.special_btn.frame = (w - m - 84, bottom + 4 + (strip_h - 36) / 2.0, 84, 36)
+        self.hand.frame = (m, y, full, max(0.0, bottom - y))   # never under the strip or the buttons
         bw = (w - 2 * m - 16) / 3
         self.left_btn.frame = (m, bar_y, bw, bar_h)
         self.mid_btn.frame = (m + bw + 8, bar_y, bw, bar_h)
         self.right_btn.frame = (m + 2 * (bw + 8), bar_y, bw, bar_h)
-        self.toast.frame = (m + 20, bar_y - 40, w - 2 * m - 40, 32)
+        # over the played cards' row, never over its name (a short phone gets a shorter toast)
+        top = max(bar_y - 52, self.strip.y + getattr(self.strip, "label_h", 13.0) + 2)
+        self.toast.frame = (m + 20, top, w - 2 * m - 40, bar_y - 6 - top)
         if self.overlay is not None:
             self.overlay.frame = (0, 0, w, h)
             if hasattr(self.overlay, "layout"):
@@ -645,25 +834,37 @@ class GameScreen(Screen):
         self.refresh(after_action=False)
 
     # ------------------------------------------------------------------ refresh
+    def music_slot(self) -> Optional[str]:
+        """The table's music follows the castle's stage: the Jacks', the Queens' or the
+        Kings' (``audio.stage`` of the enemy in play); none once the game is over (its
+        jingle plays alone)."""
+        from .audio import stage
+        g = self.game
+        if g is None or g.is_over:
+            return None
+        if g.enemy is None:
+            return self.app.audio.slot or "jack"
+        return stage(g.card(g.enemy.card_id).rank, g.enemy.attack)
+
     def refresh(self, after_action: bool = True) -> None:
         self.return_overlay = None
         g = self.game = self.app.game  # type: ignore[assignment]
+        self.app.audio.music(self.music_slot())
         # (mission 10's face-up enemy deck shows its next enemy in the enemy panel)
         self.status.text = status_text(g, self.status.width)
+        self._refresh_piles()
         self.enemy.game = g
-        self.enemy.set_needs_display()
-        # in the order the cards entered play (the clean-up's default order)
-        played = [g.card(c) for p in g.plays for c in p.card_ids]
-        self.strip.set_cards(played, "Played against this enemy")
-        self.strip.set_needs_display()
+        self.enemy.projection, self.enemy.warn, self.enemy.paying = None, False, None
+        self.enemy.refresh()
+        self.hand.warned = set()
         uses_zone = bool(g.mission_zone) or getattr(g.rules, "uses_mission_zone", False)
-        if uses_zone != (not self.zone.hidden):
+        if self.zone.hidden != (not uses_zone):
             self.zone.hidden = not uses_zone
             self.layout()
         if uses_zone:
-            zone_cards, title = zone_caption(g)
-            self.zone.set_cards(zone_cards, title)
-            self.zone.set_needs_display()
+            self.zone.set_cards(zone_caption(g)[0])
+        # in the order the cards entered play (the clean-up's default order)
+        self.strip.set_cards([g.card(c) for p in g.plays for c in p.card_ids])
         if g.is_over:
             self._table_under_box(None if self._hand_hidden() else self.shown_player)
             if self.app.in_campaign:
@@ -681,6 +882,10 @@ class GameScreen(Screen):
         if self.rules_pending:
             self._show_overlay(RulesOverlay(self))
             return
+        if self.info_start:
+            self.info_start = False
+            from . import info
+            self.app.show_info(info.build(g, g.last_events, self.app.settings, start=True))
         kind = (g.decision or {}).get("kind") if g.phase == PHASE_DECIDE else None
         if kind == "team_discard":
             self._refresh_team_damage()
@@ -712,7 +917,7 @@ class GameScreen(Screen):
                 return
             self.shown_player = seat
             self._table_under_box(seat)
-            self._show_overlay(PICK_OVERLAYS.get(kind, PickOverlay)(self))
+            self._show_overlay(pick_overlay_class(g, kind)(self))
             return
         # The seat whose hand is shown: the attacker, or whoever must decide (Kinfolk
         # Flute, Azure Emblem).
@@ -734,11 +939,29 @@ class GameScreen(Screen):
             self.hand.badges = dict((cid, "flute") for cid in flute)
             self.hand.badges.update(locked)
             self.hand.set_cards(g.hand() + [g.card(c) for c in flute], keep_selection=False)
-        specials = g.rules.special_actions(g)
-        self.special_btn.hidden = not specials
-        if specials:
-            self.special_btn.title = "Flute" if all(a.get("name") == "flute_store" for a in specials) else "Actions"
         self._update_controls()
+
+    def _refresh_piles(self) -> None:
+        """The piles' counts and top cards: the discard and banished piles lie face up (the
+        top card shows), the reserve and the castle face down (mission 10's enemy deck is
+        face up: its next enemy shows). The banished pile is on the table in Legacy, or once
+        something is banished."""
+        g = self.game
+        legacy = bool(getattr(g.rules, "legacy", False))
+        v = self.pile_views
+        v["reserve"].label = "Reserve" if legacy else "Tavern"
+        face_up_castle = getattr(g.rules, "mission", 0) == 10 and bool(g.castle)
+        v["castle"].set_pile(len(g.castle), g.card(g.castle[0]) if face_up_castle else None)
+        v["reserve"].set_pile(len(g.tavern))
+        v["discard"].set_pile(len(g.discard), g.card(g.discard[0]) if g.discard else None)
+        # the last card banished is on top
+        v["banished"].set_pile(len(g.banished), g.card(g.banished[-1]) if g.banished else None)
+        hide = not (legacy or g.banished)
+        if v["banished"].hidden != hide:
+            v["banished"].hidden = hide
+            self.layout()
+        for pv in v.values():
+            pv.set_needs_display()
 
     def reveal_hand(self) -> None:
         self.shown_player = self.game.deciding
@@ -753,10 +976,14 @@ class GameScreen(Screen):
         g = self.game
         self.hand.badges = {}
         self.hand.set_cards(g.hand(seat) if seat is not None else [], keep_selection=False)
-        self.message.text = self.message_text
         for b, primary in ((self.left_btn, False), (self.mid_btn, False), (self.right_btn, True)):
             set_enabled(b, False, primary)
+            # a tally ("Discard 7/10") is what the player who held the phone picked: gone
+            b.title = re.sub(r" \d+/\d+$", "", b.title or "")
         self.special_btn.hidden = True
+        self.hand.warned = set()
+        self.enemy.projection, self.enemy.warn, self.enemy.paying = None, False, None
+        self.enemy.refresh()
         self.toast.hidden = True      # a Hint names a card of the hand that was shown
 
     def _hand_hidden(self) -> bool:
@@ -807,12 +1034,45 @@ class GameScreen(Screen):
         self.refresh(after_action=False)
 
     def _update_controls(self) -> None:
+        """Bring the action bar, the hand's greying and the header up to date with the game
+        and the selection. The buttons' final looks are worked out on stand-ins first and
+        set once, where they changed: a system button fades on every change of its title or
+        state, and resetting a button's title and back on each tap made it blink."""
+        real = (self.left_btn, self.mid_btn, self.right_btn, self.special_btn)
+        drafts = [ButtonDraft(b) for b in real]
+        self.left_btn, self.mid_btn, self.right_btn, self.special_btn = drafts
+        try:
+            self._work_out_controls()
+        finally:
+            self.left_btn, self.mid_btn, self.right_btn, self.special_btn = real
+            for d in drafts:
+                d.commit(self.button_fonts)
+
+    def _work_out_controls(self) -> None:
         g = self.game
         sel = list(self.hand.selected)
-        name = g.active_player.name
+        had_special = not self.special_btn.hidden
+        self.special_btn.hidden = True
+        self.hand.warned = set()
+        projection: Optional[dict] = None
+        warn, paying = False, None
         if g.phase == PHASE_PLAY:
-            self.hand.selectable = lambda c: not g.hand_locked(c.id) if c.id in g.active_player.hand else True
-            self.hand.refresh_dim()
+            # Greyed: a card that no legal play has together with the cards selected so far.
+            # A card the solo Kinfolk Flute stores only joins a kinfolk set already begun,
+            # unless the flute's cards make a set on their own. A greyed card that is a
+            # legal play on its own (or begins such a flute set) starts a new selection.
+            hand_ids = set(g.active_player.hand)
+            plays = [set(p) for p in g.legal_plays()]
+            chosen = set(sel)
+            fits = [p for p in plays if chosen <= p]
+            flute_only = set(c for p in plays if not (p & hand_ids) for c in p)
+            if chosen and not (chosen & hand_ids) and not any(chosen <= p for p in plays if not (p & hand_ids)):
+                # the hand card that held the flute cards in a kinfolk set went: they go too
+                # (unless they make a set on their own), as a flute card cannot begin one
+                self.hand.set_selection([])
+                return
+            self.hand.selectable = lambda c: c.id in chosen or (
+                (c.id in hand_ids or bool(chosen) or c.id in flute_only) and any(c.id in p for p in fits))
             self.left_btn.title = "Yield"
             set_enabled(self.left_btn, g.can_yield(), False)
             if g.n_players == 1:
@@ -826,61 +1086,61 @@ class GameScreen(Screen):
                 self.mid_btn.hidden = not self.app.settings.get("show_hints", True)
                 set_enabled(self.mid_btn, True, False)
             self.right_btn.title = "Play"
-            if g.extra.get("jester_attack"):
-                self.message_text = "%s claimed the Jester: this attack ignores immunity." % name
             if sel:
                 ok, info = g.check_play(sel)
-                if ok:
-                    pv = g.preview_play(sel)
-                    self.message.text = describe_preview(g, pv)
-                    set_enabled(self.right_btn, True)
-                else:
-                    self.message.text = info
-                    set_enabled(self.right_btn, False)
+                pv = g.preview_play(sel) if ok else {}
+                if pv.get("ok"):
+                    # what the play would do shows on the header (and in full on a tap on the
+                    # attack); a class power the enemy blocks puts a jagged white edge on the card
+                    # and on the enemy
+                    projection = pv
+                    warn = self._clash(pv, sel)
+                set_enabled(self.right_btn, bool(pv.get("ok")))
             else:
-                self.message.text = self.message_text or ("%s: tap cards to play, then Play." % name)
                 set_enabled(self.right_btn, False)
+            specials = g.rules.special_actions(g)
+            if specials:
+                # the Kinfolk Flute has a button of its own beside the played cards, solo too
+                # (a solo player may yield, so it no longer stands in Yield's place)
+                self.special_btn.hidden = False
+                self.special_btn.title = special_title(specials)
+            self.hand.refresh_dim()
         elif g.phase == PHASE_SUFFER:
             need = g.pending_damage
             hand_ids = set(g.active_player.hand)
-            # only hand cards pay damage (not the solo Kinfolk Flute's stored cards)
-            self.hand.selectable = lambda c: c.id in hand_ids and not g.hand_locked(c.id)
-            self.hand.refresh_dim()
             if any(c not in hand_ids for c in sel):
                 self.hand.set_selection([c for c in sel if c in hand_ids])
                 return
             total = sum(g.card(c).defence_value for c in sel)
+            # Legacy (p.18): one card at a time, in the order tapped; no card may follow once
+            # the damage is covered (the last one ends on top of the discard pile)
+            one_by_one = g.rules.sequential_discard(g)
+            covered = one_by_one and total >= need
+            chosen = set(sel)
+            # only hand cards pay damage (not the solo Kinfolk Flute's stored cards); greyed
+            # once a one-at-a-time discard is covered
+            self.hand.selectable = lambda c: c.id in chosen or (
+                c.id in hand_ids and not g.hand_locked(c.id) and not covered)
             feign = g.feign_death_available()
             self.left_btn.title = "Feign death" if feign else "Suggest"
             set_enabled(self.left_btn, True, False)
             self.mid_btn.title = "Jester" if self.width < 385 else "Jester power"
             self.mid_btn.hidden = not (g.n_players == 1 and g.rules.solo_jester_mode(g) == "refresh")
-            set_enabled(self.mid_btn, g.can_use_solo_jester(), False)
-            self.right_btn.title = "Discard"
+            # a hand too short to pay lights the Jester power up (it draws a new hand)
+            short = g.hand_defence_value() < need
+            set_enabled(self.mid_btn, g.can_use_solo_jester(), short)
+            self.right_btn.title = "Discard %d/%d" % (total, need) if need > 0 else "Discard"
             whole = set(sel) == hand_ids and bool(sel)
-            # Legacy (p.18): one card at a time, in the order tapped; no card may follow once
-            # the damage is covered (the last one ends on top of the discard pile)
-            one_by_one = g.rules.sequential_discard(g)
             in_order = not one_by_one or sum(g.card(c).defence_value for c in sel[:-1]) < need
             set_enabled(self.right_btn, (total >= need and need > 0 and in_order) or (feign and whole))
-            self.message.text = "%s suffers %d damage. Select cards worth at least %d (selected: %d)." % (
-                name, need, need, total)
-            # one hint at most (the message has three lines)
-            if one_by_one and total >= need and not in_order and not (feign and whole):
-                self.message.text = ("%s suffers %d damage. In this order the damage is covered before %s: tap the cards "
-                                     "in the order they are discarded, without a card too many." % (
-                                         name, need, g.card(sel[-1]).label()))
-            elif g.hand_defence_value() < need and g.can_use_solo_jester():
-                self.message.text += " Your hand is short: use the Jester power."
-            elif feign:
-                self.message.text += " At the hand limit you may feign death: discard everything."
-            elif one_by_one and len(sel) >= 2:
-                self.message.text += " Discard one at a time: the last card ends on top of the discard pile."
-            elif any(g.hand_locked(c) for c in g.active_player.hand):
-                self.message.text += " Pilgrims never leave your hand."
+            paying = (total, need)
+            specials = g.rules.special_actions(g)
+            if specials:
+                self.special_btn.hidden = False
+                self.special_btn.title = special_title(specials)
+            self.hand.refresh_dim()
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "chanter_discard":
             # Chanter: the shown hand belongs to a player over the limit, who discards down to it.
-            d = g.decision or {}
             acts = [a for a in g.legal_actions() if a["type"] == "chanter_discard"]
             needs = int(acts[0]["needs"]) if acts else 0
             allowed = set(acts[0]["pick_from"]) if acts else set()
@@ -889,11 +1149,8 @@ class GameScreen(Screen):
             self.left_btn.title = "Suggest"
             set_enabled(self.left_btn, True, False)
             self.mid_btn.hidden = True
-            self.right_btn.title = "Discard %d" % needs
+            self.right_btn.title = "Discard %d/%d" % (len(sel), needs)
             set_enabled(self.right_btn, len(sel) == needs and needs > 0)
-            who = g.players[g.deciding].name
-            self.message.text = "Chanter: %s drew to %d cards and must discard down to %d. Select %d card%s and tap Discard (%d selected)." % (
-                who, len(g.players[g.deciding].hand), g.config.max_hand, needs, "" if needs == 1 else "s", len(sel))
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") in HAND_PICKS:
             # One hand card leaves: into the mission zone (mission 10's bard, bane 12), the
             # discard or banished pile (mission 11's beasts, bane 21, bane 23's choice).
@@ -912,11 +1169,6 @@ class GameScreen(Screen):
             self.mid_btn.hidden = True
             self.right_btn.title = spec["verb"]
             set_enabled(self.right_btn, len(sel) == 1 and sel[0] in allowed)
-            who = g.players[g.deciding].name
-            if sel and sel[0] in allowed:
-                self.message.text = spec["chosen"] % {"who": who, "card": g.card(sel[0]).label()}
-            else:
-                self.message.text = spec["text"] % {"who": who}
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "mother_banish":
             # Evergreen Mother, 2+ players: another player must banish one card from hand.
             if len(sel) > 1:
@@ -930,14 +1182,6 @@ class GameScreen(Screen):
             self.mid_btn.hidden = True
             self.right_btn.title = "Banish"
             set_enabled(self.right_btn, len(sel) == 1 and sel[0] in allowed)
-            d = g.decision or {}
-            who = g.players[g.deciding].name
-            corrupt = g.card(str(d.get("card"))).label() if d.get("card") in g.cards else "a corrupted card"
-            if sel:
-                self.message.text = "%s banishes %s from hand (Evergreen Mother, for %s)." % (who, g.card(sel[0]).label(), corrupt)
-            else:
-                self.message.text = ("Evergreen Mother: %s entered play, so %s must banish one card from hand instead of "
-                                     "the reserve. Select it and tap Banish." % (corrupt, who))
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "pile_rescue":
             # Mission 9: the pile is chosen; now the hand card to banish for the rescue.
             if len(sel) > 1:
@@ -952,13 +1196,6 @@ class GameScreen(Screen):
             self.mid_btn.hidden = True
             self.right_btn.title = "Banish"
             set_enabled(self.right_btn, len(sel) == 1 and sel[0] in allowed)
-            piles = g.extra.get("captured", [])
-            top = g.card(piles[k][0]).label() if k < len(piles) and piles[k] else "?"
-            if sel:
-                self.message.text = "%s banishes %s: %s is rescued from pile %d to the discard pile." % (
-                    name, g.card(sel[0]).label(), top, k + 1)
-            else:
-                self.message.text = "Rescue %s from captured pile %d: select the card to banish from hand and tap Banish." % (top, k + 1)
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "team_discard":
             # Mission 6: the shown hand belongs to whoever discards next for Myla's team damage.
             if len(sel) > 1:
@@ -968,18 +1205,14 @@ class GameScreen(Screen):
             self.hand.refresh_dim()
             d = g.decision or {}
             remaining = int(d.get("damage", 0)) - int(d.get("paid", 0))
-            seat = 0 if g.n_players == 1 else self.team_seat
-            who = g.players[seat].name if seat is not None else name
             self.left_btn.title = "Players" if g.n_players > 1 else "Suggest"
             set_enabled(self.left_btn, True, False)
             self.mid_btn.hidden = True
             self.right_btn.title = "Discard"
             set_enabled(self.right_btn, len(sel) == 1)
-            self.message.text = "Team damage: %d to go. %s: select one card and tap Discard." % (remaining, who)
-            if sel:
-                worth = g.card(sel[0]).defence_value
-                self.message.text = "Team damage: %d to go. %s discards %s (worth %d)%s." % (
-                    remaining, who, g.card(sel[0]).label(), worth, ", enough" if worth >= remaining else "")
+            worth = g.card(sel[0]).defence_value if sel else 0
+            self.right_btn.title = "Discard %d/%d" % (worth, remaining)
+            paying = (worth, remaining)
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "whistle_add":
             # Scarlet Whistle, 2+ players: the shown hand belongs to another player, who may
             # add one card (not a Jester) to the attacker's solitary companion or beast.
@@ -994,18 +1227,11 @@ class GameScreen(Screen):
             self.mid_btn.hidden = True
             self.right_btn.title = "Add"
             set_enabled(self.right_btn, len(sel) == 1 and sel[0] in adds)
-            d = g.decision or {}
-            play = g.plays[int(d.get("play_index", len(g.plays) - 1))]
-            attacker = g.players[play.player].name
-            attack = " + ".join(g.card(c).label() for c in play.card_ids)
-            who = g.players[g.deciding].name
             if sel and sel[0] in adds:
                 pv = g.preview_decision({"type": "whistle_add", "card": sel[0]})
-                self.message.text = "%s adds %s (attack %d): %s" % (
-                    who, g.card(sel[0]).label(), pv.get("attack", 0), describe_preview(g, pv))
-            else:
-                self.message.text = ("%s: add one card to %s's %s attack (Scarlet Whistle)? Any card but a Jester. "
-                                     "Select it and tap Add, or Pass." % (who, attacker, attack))
+                if pv.get("ok"):
+                    projection = pv
+                    warn = self._clash(pv, sel)
         elif g.phase == PHASE_DECIDE and (g.decision or {}).get("kind") == "emblem_place":
             # Azure Emblem, 2+ players: the shown hand belongs to another player, who may
             # place one card face down on top of the reserve before the attacker's mage looks.
@@ -1020,24 +1246,15 @@ class GameScreen(Screen):
             self.mid_btn.hidden = True
             self.right_btn.title = "Place"
             set_enabled(self.right_btn, len(sel) == 1 and sel[0] in places)
-            d = g.decision or {}
-            play = g.plays[int(d.get("play_index", len(g.plays) - 1))]
-            attacker = g.players[play.player].name
-            attack = " + ".join(g.card(c).label() for c in play.card_ids)
-            who = g.players[g.deciding].name
-            if sel:
-                self.message.text = "%s places %s face down on top of the reserve deck: %s's mage reveals it first." % (
-                    who, g.card(sel[0]).label(), attacker)
-            else:
-                self.message.text = ("%s: place one card on the reserve deck for %s's %s attack (Azure Emblem)? "
-                                     "Select a card and tap Place, or Pass." % (who, attacker, attack))
         elif g.phase == PHASE_DECIDE:
             # Kinfolk Flute: the shown hand belongs to the deciding player; only cards that
             # keep the attack a valid kinfolk attack may be selected.
             acts = g.legal_actions()
             adds = [a for a in acts if a["type"] == "flute_add"]
-            eligible = set(cid for a in adds for cid in a["card_ids"])
-            self.hand.selectable = lambda c: c.id in eligible
+            sets = [set(a["card_ids"]) for a in adds]
+            picked = set(sel)
+            # greyed as in the play step: a card no addition has together with those picked
+            self.hand.selectable = lambda c: c.id in picked or any(picked | set([c.id]) <= s_ for s_ in sets)
             self.hand.refresh_dim()
             self.left_btn.title = "Pass"
             set_enabled(self.left_btn, True, False)
@@ -1045,26 +1262,28 @@ class GameScreen(Screen):
             self.right_btn.title = "Add"
             legal = bool(sel) and any(sorted(a["card_ids"]) == sorted(sel) for a in adds)
             set_enabled(self.right_btn, legal)
-            d = g.decision or {}
-            play = g.plays[int(d.get("play_index", len(g.plays) - 1))]
-            attacker = g.players[play.player].name
-            attack = " + ".join(g.card(c).label() for c in play.card_ids)
-            who = g.players[g.deciding].name
             if legal:
                 pv = g.preview_decision({"type": "flute_add", "card_ids": sel})
-                self.message.text = "%s adds %s (attack %d): %s" % (
-                    who, " + ".join(g.card(c).label() for c in sel), pv.get("attack", 0), describe_preview(g, pv))
-            elif sel:
-                self.message.text = "Only %ss may join, and the attack must stay at 10 or less." % d.get("strength")
-            else:
-                self.message.text = "%s: add to %s's %s attack? Select %ss (total at most 10) and tap Add, or Pass." % (
-                    who, attacker, attack, d.get("strength"))
+                if pv.get("ok"):
+                    projection = pv
+                    warn = self._clash(pv, sel)
         for b in (self.left_btn, self.mid_btn, self.right_btn):
             fit_title(b, 16)     # the action bar's size, smaller only for a long title
-        self.message.set_needs_display()
+        self.hand.refresh_dim()   # (a decision's clash edge comes with its forecast)
+        self.enemy.show(projection, warn, paying)
+        if had_special == self.special_btn.hidden:
+            self.layout()     # the played cards make room for the button beside them, or take it back
+
+    def _clash(self, pv: dict, sel: List[str]) -> bool:
+        """Mark the selected cards whose class power the enemy blocks (a jagged white edge on them and
+        on the enemy), by the classes they have in play. A power whose immunity hangs on a
+        card still face down is not marked (the forecast does not know it)."""
+        g = self.game
+        blocked = [suit for suit, ev in pv["powers"].items() if ev.get("immune")]
+        self.hand.warned = set(c for c in sel if any(s_ in g.rules.card_suits(g, g.card(c)) for s_ in blocked))
+        return bool(self.hand.warned)
 
     def _selection_changed(self) -> None:
-        self.message_text = ""
         self._update_controls()
 
     # ------------------------------------------------------------------ actions
@@ -1075,9 +1294,28 @@ class GameScreen(Screen):
             fn()
         except IllegalAction as e:
             self.app.undo_stack.pop()
+            self.app.audio.effect("error")
             self.show_toast(str(e))
             return
-        self.message_text = describe_events(g)
+        from . import info
+        before = self.app.undo_stack[-1] if self.app.undo_stack else None
+        try:
+            cards = info.build(g, g.last_events, self.app.settings, before=before, app=self._info_app())
+        except Exception:
+            # on the phone a failing pop-up is never in the way of the game (errors.log
+            # keeps it); off the phone it fails the tests
+            if not store._is_pythonista():
+                raise
+            import traceback
+            try:
+                store.log_error("Info pop-ups\n" + traceback.format_exc())
+            except Exception:
+                pass
+            cards = []
+        if cards:
+            self.app.show_info(cards)    # each card's clip speaks for its step
+        else:
+            self.app.audio.game_events(g.last_events)
         if g.is_over:
             if self.app.in_campaign:
                 self.campaign_result = self.app.finish_attempt()
@@ -1087,6 +1325,16 @@ class GameScreen(Screen):
         else:
             self.app.autosave()
         self.refresh()
+
+    def _info_app(self) -> dict:
+        """What the info pop-ups need from the app: the coins losing this campaign mission
+        now would earn (one per loss of it so far, this one included)."""
+        camp = self.app.campaign
+        g = self.game
+        if (not self.app.in_campaign or camp is None or camp.finished
+                or str(getattr(g.config, "rules_id", "")) == "evergreen"):
+            return {}
+        return {"coins_on_loss": camp.losses_on(camp.mission) + 1}
 
     def _left(self, sender) -> None:
         g = self.game
@@ -1190,10 +1438,30 @@ class GameScreen(Screen):
         self._remember_place()
         self._show_overlay(PilesOverlay(self, pile or ("discard" if self.game.discard else "reserve")))
 
+    def _show_strip(self, which: str) -> None:
+        """Every card in a full row (a tap on the card back that starts it): the mission
+        zone or the cards played against the enemy, the oldest first."""
+        if self.overlay is not None:
+            return
+        strip = self.zone if which == "zone" else self.strip
+        self._remember_place()
+        self._show_overlay(CardListOverlay(self, strip.label, [c.id for c in strip.cards]))
+
+    @shows_errors("Opening the attack")
+    def _show_attack(self) -> None:
+        """The attack's card (a tap on the attack number): the enemy's attack beside the shield."""
+        g = self.game
+        if g.enemy is None or self.overlay is not None:
+            return
+        pv = self.enemy.projection
+        popup = CardPopup("Attack", "", [("Close", lambda s: popup.close(), False)], dismissable=True,
+                          make_face=lambda w, h: attack_face(g, pv, w, h))
+        show_card_popup(self, popup)
+
     def _remember_place(self) -> None:
         """Before a menu or a viewer opens over the table or a choice box, remember where Back
         goes (a menu opened from a viewer keeps the place remembered first)."""
-        if not isinstance(self.overlay, (GameMenuOverlay, PilesOverlay, LogOverlay, RulesOverlay)):
+        if not isinstance(self.overlay, (GameMenuOverlay, PilesOverlay, LogOverlay, RulesOverlay, CardListOverlay)):
             self.return_overlay = self.overlay
 
     def _back_to_game(self) -> None:
@@ -1242,9 +1510,7 @@ class Overlay(ui.View):
         super().__init__(**kw)
         self.screen = screen
         self.background_color = (0, 0, 0, 0.72)
-        self.panel = ui.View()
-        self.panel.background_color = T.PANEL
-        self.panel.corner_radius = 16
+        self.panel = veil.Panel(seed=type(self).__name__)   # dark, torn along its top
         self.peek_btn = None
         self.peeking = False
         self._peek_saved: tuple = ()
@@ -1284,13 +1550,21 @@ class Overlay(ui.View):
                 v.hidden = True
             self.background_color = (0, 0, 0, 0.0)
             self.panel.background_color = None
+            self._ghost(True)
         elif self._peek_saved:
             bg, panel_bg, hidden = self._peek_saved
             self.background_color = bg
             self.panel.background_color = panel_bg
+            self._ghost(False)
             for v in hidden:
                 v.hidden = False
             self._peek_saved = ()
+
+    def _ghost(self, on: bool) -> None:
+        """The drawn panel (``veil.Panel``) fades away with the box, and comes back."""
+        if hasattr(self.panel, "ghost"):
+            self.panel.ghost = on
+            self.panel.set_needs_display()
 
     def touch_ended(self, touch) -> None:
         # a second finger on the screen while the button is held does not end the hold; a
@@ -1322,11 +1596,15 @@ class Overlay(ui.View):
         items = self.build()
         y = 20
         for v in items:
-            v.frame = (20, y, pw - 40, v.height)
+            if isinstance(v, veil.RoughRule):
+                # a rule between plain rows: short and centred
+                v.frame = (20 + (pw - 40) * 0.2, y - 1, (pw - 40) * 0.6, v.height)
+            else:
+                v.frame = (20, y, pw - 40, v.height)
             if isinstance(v, ui.Button):
                 fit_title(v)
             self.panel.add_subview(v)
-            y += v.height + 12
+            y += v.height + getattr(self, "gaps", {}).get(id(v), 12)
         y = self._add_peek(pw, y)
         ph = y + 8
         self.panel.frame = ((self.width - pw) / 2, max(T.TOP_INSET, (self.height - ph) / 2), pw, ph)
@@ -1496,7 +1774,7 @@ class PickOverlay(Overlay):
         options: List[ui.View] = []
         for a in cards:
             options.append(make_button(self.option_title(g, a, short),
-                                       (lambda act: lambda s: self.screen.decide(act))(a), (0, 0, 10, 44)))
+                                       (lambda act: lambda s: self.screen.decide(act))(a), (0, 0, 10, 44), False))
         tail: List[ui.View] = []
         for a in acts:
             if not self.is_option(a):
@@ -1586,78 +1864,14 @@ def attack_summary(g: Game, play_index) -> str:
     return text
 
 
-class MagePeekOverlay(PickOverlay):
-    """The Mage's secret look: the cards taken from the top of the reserve in a row (Jesters
-    and corrupted cards dimmed, they are discarded), one button per card that may join the
-    attack, or a single "Nothing to add" when none may."""
-
-    def heading(self, g: Game, d: dict) -> tuple:
-        revealed = list(d.get("revealed", []))
-        n = len(revealed)
-        if n == 0:
-            return ("Mage: the reserve deck is empty", "There was nothing to look at. The attack goes on resolving as it is.")
-        title = "Mage: %d card%s revealed" % (n, "" if n == 1 else "s")
-        summary = attack_summary(g, d.get("play_index"))
-        strength = int(d.get("strength", n))
-        text = "You looked at the top %d card%s of the reserve deck%s. Jesters and corrupted cards are discarded. " \
-               "Choose one of the rest to add to the attack; the others go to the discard pile." % (
-                   n, "" if n == 1 else "s", "" if n == strength else " (the mage's strength is %d, the deck was short)" % strength)
-        if not d.get("eligible"):
-            text = "You looked at the top %d card%s of the reserve deck, but none of them may join the attack: " \
-                   "Jesters and corrupted cards are discarded." % (n, "" if n == 1 else "s")
-        return (title, (summary + "\n\n" + text) if summary else text)
-
-    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
-        eligible = set(str(c) for c in d.get("eligible", []))
-        return [str(c) for c in d.get("revealed", []) if str(c) not in eligible]
-
-    def strip_title(self) -> str:
-        return "Revealed from the reserve deck (top first)"
-
-    def strip(self, g: Game, d: dict) -> Optional[CardStrip]:
-        revealed = [g.card(str(c)) for c in d.get("revealed", [])]
-        if not revealed:
-            return None
-        strip = CardStrip(frame=(0, 0, 10, 84))
-        strip.set_cards(revealed, self.strip_title(), self.dimmed_ids(g, d))
-        return strip
-
-
-class EmblemKeepOverlay(MagePeekOverlay):
-    """Azure Emblem, solo: after the pick, one of the other revealed cards may go back on
-    top of the reserve deck before the rest is discarded."""
-
-    def heading(self, g: Game, d: dict) -> tuple:
-        picked = g.card(str(d.get("picked", ""))).label() if d.get("picked") in g.cards else "the chosen card"
-        return ("Azure Emblem", "%s joined the attack. You may put one of the other revealed cards on top of the "
-                                "reserve deck before the rest goes to the discard pile." % picked)
-
-    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
-        return []
-
-
-class ReaverPickOverlay(MagePeekOverlay):
-    """Reaver, second step: the revealed cards in a row; one adds its strength to the damage,
-    all are banished, then the damage is doubled."""
-
-    def heading(self, g: Game, d: dict) -> tuple:
-        n = len(d.get("revealed", []))
-        return ("Reaver: %d card%s revealed" % (n, "" if n == 1 else "s"),
-                "Choose the card whose strength is added to the damage (%d so far). All revealed cards are "
-                "banished, then the damage is doubled." % int(d.get("damage", 0)))
-
-    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
-        return []
-
-    def strip_title(self) -> str:
-        return "Revealed from the reserve deck (all are banished)"
-
-
-def pile_top_why(g: Game, pile: str) -> str:
+def pile_top_why(g: Game, pile: str, exact: bool = False) -> str:
     """Why the top card of the discard or the banished pile matters in this game (the order
-    questions explain themselves with it)."""
+    questions explain themselves with it); ``exact``: the enemy just fell to exact damage."""
     number = getattr(g.rules, "mission", 0)
     if pile == "banished":
+        if number == 12 and exact:
+            return ("Exact kill: nothing enters the mission zone next turn; the top banished card enters "
+                    "the turn after.")
         return {5: "The top banished card goes into the mission zone at the end of the turn.",
                 11: "The enemy gains the top banished card's strength and classes.",
                 12: "The top banished card goes into the mission zone at the start of the next turn."}.get(
@@ -1725,28 +1939,132 @@ class DeclareOverlay(PickOverlay):
         return strip
 
 
-class ReaverCountOverlay(PickOverlay):
-    """Reaver, first step: how many cards to reveal from the top of the reserve deck (a grid
-    of numbers when the deck is big)."""
+class CountOverlay(Overlay):
+    """A number to choose (the Reaver's reveal, the Chanter's declaration): a stepper with
+    the number large between − and +, a line saying what that number means, and one
+    button acting on it. A step changes the number, the line and the button in place: a
+    rebuild would drop a key that is being held."""
+
+    def __init__(self, screen: GameScreen, **kw) -> None:
+        super().__init__(screen, **kw)
+        self.value: Optional[int] = None
+        self.stepper: Optional[CountStepper] = None
+        self.caption_label: Optional[ui.Label] = None
+        self.go_btn: Optional[ui.Button] = None
 
     def heading(self, g: Game, d: dict) -> tuple:
-        return ("Reaver", "Choose how many cards to reveal from the top of the reserve deck (%d left). One of "
-                          "them adds its strength to the damage, all of them are banished, then the damage is "
-                          "doubled." % len(g.tavern))
+        return ("How many?", "")
 
-    def columns(self, n: int) -> int:
-        return 5 if n > self.MANY else 1
+    def first(self, g: Game, d: dict, lo: int, hi: int) -> int:
+        return lo
+
+    def caption(self, g: Game, d: dict, n: int) -> str:
+        return ""
+
+    def go_title(self, g: Game, d: dict, a: dict) -> str:
+        return a.get("label", str(a.get("count")))
+
+    def counts(self, g: Game) -> Dict[int, dict]:
+        return dict((int(a["count"]), a) for a in g.legal_actions() if "count" in a)
+
+    def build(self) -> List[ui.View]:
+        g = self.screen.game
+        d = g.decision or {}
+        acts = self.counts(g)
+        title, text = self.heading(g, d)
+        items: List[ui.View] = [make_label(title, (0, 0, 10, 36), 20, True, T.ACCENT, ui.ALIGN_CENTER),
+                                self.text(text, 13)]
+        if not acts:
+            items.append(make_button("Game menu", lambda s: self.screen._menu(s), (0, 0, 10, 36), False, 13))
+            return items
+        lo, hi = min(acts), max(acts)
+        if self.value is None or self.value not in acts:
+            self.value = max(lo, min(hi, self.first(g, d, lo, hi)))
+        self.stepper = CountStepper(self.value, lo, hi, self._changed, frame=(0, 0, 10, 72))
+        # as tall as the longest line any number gives, so a step never needs a rebuild
+        tallest = max(self.text(self.caption(g, d, n), 13).height for n in sorted(set((lo, hi, self.value))))
+        self.caption_label = self.text(self.caption(g, d, self.value), 13, color=T.MUTED, min_height=tallest)
+        self.go_btn = make_button(self.go_title(g, d, acts[self.value]), lambda s: self._go(), (0, 0, 10, 46))
+        items += [self.stepper, self.caption_label, self.go_btn,
+                  make_button("Game menu", lambda s: self.screen._menu(s), (0, 0, 10, 36), False, 13)]
+        return items
+
+    def _changed(self, n: int) -> None:
+        g = self.screen.game
+        d = g.decision or {}
+        acts = self.counts(g)
+        if n not in acts:
+            return
+        self.value = n
+        if self.caption_label is not None:
+            self.caption_label.text = self.caption(g, d, n)
+        if self.go_btn is not None:
+            self.go_btn.title = self.go_title(g, d, acts[n])
+            fit_title(self.go_btn)
+
+    def _go(self) -> None:
+        acts = self.counts(self.screen.game)
+        if self.value in acts:
+            self.screen.decide(acts[self.value])
 
 
-class ChanterDeclareOverlay(PickOverlay):
-    """Chanter: how many cards everyone draws (a grid of numbers, 0 included)."""
+class ReaverCountOverlay(CountOverlay):
+    """Reaver, first step: how many cards to reveal from the top of the reserve deck."""
 
     def heading(self, g: Game, d: dict) -> tuple:
-        return ("Chanter", "Declare any number from 0 to %d: starting with you and going clockwise, every player "
-                           "draws that many cards ignoring the hand limit, then discards down to it." % len(g.tavern))
+        return ("Reaver", "Choose how many cards to reveal from the top of the reserve deck. One of them adds "
+                          "its strength to the damage, all of them are banished, then the damage is doubled.")
 
-    def columns(self, n: int) -> int:
-        return 5 if n > self.MANY else 1
+    def caption(self, g: Game, d: dict, n: int) -> str:
+        left = len(g.tavern) - n
+        return "%d of the %d reserve cards revealed and banished; %d left in the deck." % (n, len(g.tavern), left)
+
+    def go_title(self, g: Game, d: dict, a: dict) -> str:
+        return "Reveal %d" % int(a["count"])
+
+
+class ChanterDeclareOverlay(CountOverlay):
+    """Chanter: how many cards everyone draws (0 included). It starts at the number that
+    fills the declaring player's hand to the limit; the line under it says what each
+    player's hand comes to and who then discards."""
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        return ("Chanter", "Declare a number: starting with you and going clockwise, every player draws that "
+                           "many cards ignoring the hand limit, then discards down to it.")
+
+    def first(self, g: Game, d: dict, lo: int, hi: int) -> int:
+        me = int(d.get("player", g.active))
+        return g.config.max_hand - len(g.players[me].hand)
+
+    def draws(self, g: Game, d: dict, n: int) -> List[tuple]:
+        """(seat, hand before, cards drawn) clockwise from the declaring player."""
+        me = int(d.get("player", g.active))
+        left = len(g.tavern)
+        out = []
+        for k in range(g.n_players):
+            p = (me + k) % g.n_players
+            got = min(n, left)
+            left -= got
+            out.append((p, len(g.players[p].hand), got))
+        return out
+
+    def caption(self, g: Game, d: dict, n: int) -> str:
+        limit = g.config.max_hand
+        parts = []
+        for p, had, got in self.draws(g, d, n):
+            over = had + got - limit
+            who = "Your hand" if g.n_players == 1 else ("You" if p == int(d.get("player", g.active)) else g.players[p].name)
+            parts.append("%s: %d → %d%s" % (who, had, had + got, ", discards %d" % over if over > 0 else ""))
+        text = "; ".join(parts) + " (limit %d)." % limit
+        if n and any(got < n for _, _, got in self.draws(g, d, n)):
+            text += " The reserve runs out."
+        return text
+
+    def go_title(self, g: Game, d: dict, a: dict) -> str:
+        n = int(a["count"])
+        if g.n_players == 1:
+            return "Draw %d" % n if n else "Draw nothing"
+        return "Everyone draws %d" % n if n else "Nobody draws"
 
 
 class PileToReserveOverlay(PickOverlay):
@@ -1771,11 +2089,16 @@ class CardGridOverlay(Overlay):
 
     columns = 6
     single = False
+    menu_button = True       # "Game menu" under the buttons (a decision cannot be dismissed)
 
     def __init__(self, screen: GameScreen, **kw) -> None:
         super().__init__(screen, **kw)
         self.picked: List[str] = []
         self.card_views: Dict[str, CardView] = {}
+
+    def extra_head(self, g: Game, d: dict) -> List[ui.View]:
+        """Views between the heading and the grid (a row of cards for context)."""
+        return []
 
     def heading(self, g: Game, d: dict) -> tuple:
         return ("Your choice", "")
@@ -1785,6 +2108,10 @@ class CardGridOverlay(Overlay):
 
     def badges(self, g: Game, d: dict) -> Dict[str, str]:
         return {}
+
+    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
+        """Cards shown but greyed out and not tappable."""
+        return []
 
     def buttons(self, g: Game, d: dict) -> List[ui.View]:
         return []
@@ -1803,11 +2130,16 @@ class CardGridOverlay(Overlay):
         g = self.screen.game
         d = g.decision or {}
         title, text = self.heading(g, d)
-        head: List[ui.View] = [make_label(title, (0, 0, 10, 36), 20, True, T.ACCENT, ui.ALIGN_CENTER)]
+        size = 20
+        while size > 13 and text_size(title, 0, size, True)[0] > self.text_width():
+            size -= 1                       # a long title shrinks rather than being cut off
+        head: List[ui.View] = [make_label(title, (0, 0, 10, 36), size, True, T.ACCENT, ui.ALIGN_CENTER)]
         if text:
             head.append(self.text(text, 13))
+        head += list(self.extra_head(g, d))
         tail: List[ui.View] = list(self.buttons(g, d))
-        tail.append(make_button("Game menu", lambda s: self.screen._menu(s), (0, 0, 10, 36), False, 13))
+        if self.menu_button:
+            tail.append(make_button("Game menu", lambda s: self.screen._menu(s), (0, 0, 10, 36), False, 13))
         ids = self.card_ids(g, d)
         pw = self.text_width()
         cols = self.columns
@@ -1838,10 +2170,13 @@ class CardGridOverlay(Overlay):
         sv.content_offset = (0, max(0.0, min(keep_y, need + 4 - shown)))
         self.grid_view = sv
         badges = self.badges(g, d)
+        dimmed = set(self.dimmed_ids(g, d))
         self.card_views = {}
         for i, cid in enumerate(ids):
             r, c = divmod(i, cols)
-            v = CardView(g.card(cid), on_tap=self.tapped)
+            v = CardView(g.card(cid), on_tap=None if cid in dimmed else self.tapped)
+            v.dimmed = cid in dimmed
+            v.touch_enabled = cid not in dimmed
             v.small = True
             v.selected = cid in self.picked
             v.badge = badges.get(cid, "")
@@ -1919,7 +2254,8 @@ class DruidOverlay(CardGridOverlay):
             cid = self.assign.get(slot)
             label = "%s: %s" % (title, g.card(cid).label() if cid else "—")
             b = make_button(label, (lambda sl: lambda s: self.set_slot(sl))(slot),
-                            ((i % 2) * (bw + 8), (i // 2) * 48, bw, 40), bool(cid), 13)
+                            ((i % 2) * (bw + 8), (i // 2) * 48, bw, 40), False, 13)
+            set_enabled(b, True, False, chosen=bool(cid))
             fit_title(b)
             row.add_subview(b)
         confirm = make_button("Confirm", lambda s: self.confirm(), (0, 0, 10, 46))
@@ -1999,7 +2335,7 @@ class PileRescueOverlay(Overlay):
         for k, pile in enumerate(piles):
             if not pile:
                 continue
-            b = make_button("Rescue %s (pile %d, %d cards)" % (g.card(pile[0]).label(), k + 1, len(pile)),
+            b = make_button("Rescue %s (pile %d, %s)" % (g.card(pile[0]).label(), k + 1, cards_n(len(pile))),
                             (lambda idx: lambda s: self.screen.pick_pile(idx))(k), (0, 0, 10, 44))
             set_enabled(b, can)
             items.append(b)
@@ -2023,9 +2359,11 @@ class OrderOverlay(CardGridOverlay):
     def heading(self, g: Game, d: dict) -> tuple:
         kind = str(d.get("kind"))
         if kind == "banish_order":
-            return ("Enemy defeated", "The mission zone is banished first, then the enemy, then the whole discard "
-                                      "pile. Tap the zone cards in the order they are banished: the last one ends "
-                                      "on top and comes back into the zone next turn.")
+            return ("Enemy defeated", "The mission zone is banished in the order you tap, then the enemy, then the "
+                                      "whole discard pile in its order; the cards played against this enemy then "
+                                      "start the new discard pile (an attack with a mage is banished instead). The "
+                                      "zone's cards end under the enemy and the old discard pile, so next turn the "
+                                      "zone takes the old discard pile's top card, not these.")
         if kind == "discard_order":
             return ("What order?", "Mage: the revealed cards you did not choose go to the discard pile in any order. "
                                    "Tap them in order: the first tapped goes first, the last ends on top. "
@@ -2038,11 +2376,13 @@ class OrderOverlay(CardGridOverlay):
                                    "Tap them in order (the first tapped goes first, the last ends on top) or keep "
                                    "the order they were played. " + pile_top_why(g, "discard"))
         if kind == "played_banish_order":
-            return ("What order?", "Enemy defeated: the mage attack's cards are banished in any order. Tap them in "
-                                   "order (the first tapped goes first, the last ends on top) or keep the order "
-                                   "they were played. " + pile_top_why(g, "banished"))
+            return ("What order?", "Enemy defeated: the attack with a mage is banished instead of discarded (even "
+                                   "when the mage was blocked), its cards in any order. Tap them in order (the first "
+                                   "tapped goes first, the last ends on top) or keep the order they were played. "
+                                   + pile_top_why(g, "banished", bool(d.get("exact"))))
         return ("Enemy defeated", "The Lake: the mission zone goes to the discard pile in any order. Tap the cards "
-                                  "in order: the last one ends on top of the discard pile.")
+                                  "in order: the last one lies on top of the zone's cards; the enemy (on an exact "
+                                  "kill) and the played cards then go on top of them.")
 
     def card_ids(self, g: Game, d: dict) -> List[str]:
         acts = [a for a in g.legal_actions() if "needs" in a]
@@ -2052,9 +2392,14 @@ class OrderOverlay(CardGridOverlay):
         return dict((cid, str(i + 1)) for i, cid in enumerate(self.picked))
 
     def buttons(self, g: Game, d: dict) -> List[ui.View]:
-        n, total = len(self.picked), len(self.card_ids(g, d))
-        b = make_button("Confirm the order (%d of %d)" % (n, total), lambda s: self.confirm(), (0, 0, 10, 46))
-        set_enabled(b, n == total and total > 0)
+        ids = self.card_ids(g, d)
+        n, total = len(self.picked), len(ids)
+        if n == 0 and total > 1:
+            # nothing tapped yet: the order may not matter, so one tap settles it at random
+            b = make_button("Random order", lambda s: self.confirm(random.sample(ids, total)), (0, 0, 10, 46))
+        else:
+            b = make_button("Confirm the order (%d of %d)" % (n, total), lambda s: self.confirm(), (0, 0, 10, 46))
+            set_enabled(b, n == total and total > 0)
         if str(d.get("kind")) in self.KEEP:
             # the cards are shown in the order they entered play: keep it in one tap
             keep = make_button("Keep the order played", lambda s: self.confirm(self.card_ids(g, d)), (0, 0, 10, 44), False)
@@ -2085,6 +2430,189 @@ class CloseCallOverlay(CardGridOverlay):
         b = make_button(title, lambda s: self.screen.decide({"type": "close_call", "card": self.picked[0]}), (0, 0, 10, 46))
         set_enabled(b, bool(self.picked))
         return [b]
+
+
+class PickGridOverlay(CardGridOverlay):
+    """One card to pick among those shown (revealed cards): a grid as revealed, the top
+    first; a tap picks one (another moves the pick, a tap on it takes it back), then one
+    button names it and acts. Cards that may not be picked are dimmed. Options that are not
+    a card (skip, discard them all) are buttons of their own."""
+
+    single = True
+    pick_type = ""
+    none_title = "Pick a card"
+
+    def card_ids(self, g: Game, d: dict) -> List[str]:
+        return [str(c) for c in d.get("revealed", [])]
+
+    def picks(self, g: Game) -> List[dict]:
+        return [a for a in g.legal_actions() if a["type"] == self.pick_type and a.get("card")]
+
+    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
+        can = set(str(a["card"]) for a in self.picks(g))
+        return [c for c in self.card_ids(g, d) if c not in can]
+
+    def buttons(self, g: Game, d: dict) -> List[ui.View]:
+        acts = g.legal_actions()
+        picks = [a for a in acts if a["type"] == self.pick_type and a.get("card")]
+        out: List[ui.View] = []
+        if picks:
+            chosen = [a for a in picks if self.picked and str(a["card"]) == self.picked[0]]
+            b = make_button(chosen[0]["label"] if chosen else self.none_title,
+                            lambda s: self.screen.decide(chosen[0]), (0, 0, 10, 46))
+            set_enabled(b, bool(chosen))
+            out.append(b)
+        for a in acts:
+            if a.get("skip"):
+                out.append(make_button(a.get("label", a["type"]), (lambda act: lambda s: self.screen.decide(act))(a),
+                                       (0, 0, 10, 44), not picks))
+        return out
+
+
+class MagePeekOverlay(PickGridOverlay):
+    """The Mage's secret look: the cards taken from the top of the reserve as a grid (Jesters
+    and corrupted cards dimmed: they are discarded); tap the one that joins the attack, then
+    Add; "Nothing to add" when none may."""
+
+    pick_type = "mage_pick"
+    none_title = "Add a card to the attack"
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        revealed = list(d.get("revealed", []))
+        n = len(revealed)
+        if n == 0:
+            return ("Mage: the reserve deck is empty", "There was nothing to look at. The attack goes on resolving as it is.")
+        title = "Mage: %d card%s revealed" % (n, "" if n == 1 else "s")
+        summary = attack_summary(g, d.get("play_index"))
+        strength = int(d.get("strength", n))
+        text = "You looked at the top %d card%s of the reserve deck%s. Jesters and corrupted cards are discarded. " \
+               "Choose one of the rest to add to the attack; the others go to the discard pile." % (
+                   n, "" if n == 1 else "s", "" if n == strength else " (the mage's strength is %d, the deck was short)" % strength)
+        if not d.get("eligible"):
+            text = "You looked at the top %d card%s of the reserve deck, but none of them may join the attack: " \
+                   "Jesters and corrupted cards are discarded." % (n, "" if n == 1 else "s")
+        return (title, (summary + "\n\n" + text) if summary else text)
+
+
+class ReaverPickOverlay(PickGridOverlay):
+    """Reaver, second step: the revealed cards as a grid; tap the one whose strength is added
+    to the damage, then Add (all are banished, then the damage is doubled)."""
+
+    pick_type = "reaver_pick"
+    none_title = "Add a card's strength"
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        n = len(d.get("revealed", []))
+        return ("Reaver: %d card%s revealed" % (n, "" if n == 1 else "s"),
+                "Choose the card whose strength is added to the damage (%d so far). All revealed cards are "
+                "banished, then the damage is doubled." % int(d.get("damage", 0)))
+
+
+class EmblemKeepOverlay(PickGridOverlay):
+    """Azure Emblem, solo: after the pick, one of the other revealed cards may go back on
+    top of the reserve deck before the rest is discarded: tap one, then Keep; or discard
+    them all."""
+
+    pick_type = "emblem_keep"
+    none_title = "Keep a card on top of the reserve"
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        picked = g.card(str(d.get("picked", ""))).label() if d.get("picked") in g.cards else "the chosen card"
+        return ("Azure Emblem", "%s joined the attack. You may put one of the other revealed cards on top of the "
+                                "reserve deck before the rest goes to the discard pile." % picked)
+
+
+# decisions about one mission zone card: the whole zone is shown, what may not be chosen dimmed
+ZONE_PICKS = ("zone_rescue", "pilgrim_banish", "zone_banish", "zone_discard", "zone_sibling", "zone_match")
+
+
+class CardPickOverlay(PickGridOverlay):
+    """One card to choose among cards on the table (which mission zone card is rescued,
+    banished or discarded, which played card moves to the zone, the Scarlet Whistle's top
+    discard, Precision Strike's take) as a card grid: where the cards lie is shown whole (the
+    mission zone, the played cards), the cards that may not be chosen dimmed; a tap picks one
+    and the button under the grid says what happens to it. A skip is a button of its own.
+    When only one card may be chosen it comes picked."""
+
+    TEXTS = PickOverlay.TEXTS
+    none_title = "Choose a card"
+
+    def __init__(self, screen: GameScreen, **kw) -> None:
+        super().__init__(screen, **kw)
+        self.preselected = False
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        return PickOverlay.heading(self, g, d)
+
+    def picks(self, g: Game) -> List[dict]:
+        return [a for a in g.legal_actions() if a.get("card") and not a.get("skip")]
+
+    def card_ids(self, g: Game, d: dict) -> List[str]:
+        kind = str(d.get("kind"))
+        if kind in ZONE_PICKS:
+            out = list(g.mission_zone)
+        elif kind == "precision_strike":
+            out = list(g.mission_zone) + list(g.discard[:1])
+        elif kind in ("zone_move", "zone_build"):
+            out = [c for p in g.plays for c in p.card_ids]
+        else:
+            out = []
+        out = [c for c in out if c in g.cards]
+        for a in self.picks(g):
+            if str(a["card"]) not in out and str(a["card"]) in g.cards:
+                out.append(str(a["card"]))
+        return out
+
+    def badges(self, g: Game, d: dict) -> Dict[str, str]:
+        if str(d.get("kind")) == "precision_strike" and g.discard:
+            return {g.discard[0]: "discard"}
+        return {}
+
+    def build(self) -> List[ui.View]:
+        g = self.screen.game
+        d = g.decision or {}
+        can = []
+        for a in self.picks(g):
+            if str(a["card"]) not in can:
+                can.append(str(a["card"]))
+        self.picked = [c for c in self.picked if c in can]
+        if not self.preselected:
+            self.preselected = True
+            if len(can) == 1:
+                self.picked = list(can)
+        n = len(self.card_ids(g, d))
+        self.columns = 4 if n <= 4 else (5 if n <= 10 else 6)
+        return super().build()
+
+    def buttons(self, g: Game, d: dict) -> List[ui.View]:
+        acts = g.legal_actions()
+        picks = self.picks(g)
+        out: List[ui.View] = []
+        chosen = [a for a in picks if self.picked and str(a["card"]) == self.picked[0]]
+        for a in chosen:
+            out.append(make_button(a.get("label", a["type"]), (lambda act: lambda s: self.screen.decide(act))(a),
+                                   (0, 0, 10, 46)))
+        if picks and not chosen:
+            b = make_button(self.none_title, lambda s: None, (0, 0, 10, 46))
+            set_enabled(b, False)
+            out.append(b)
+        for a in acts:
+            if a not in picks:
+                out.append(make_button(a.get("label", a["type"]), (lambda act: lambda s: self.screen.decide(act))(a),
+                                       (0, 0, 10, 44), not picks))
+        return out
+
+
+def pick_overlay_class(g: Game, kind: str) -> type:
+    """The box for a decision of the deciding player's own: its own box when it has one; a
+    card grid when every option is a card on the table (or a skip); else a list of buttons."""
+    if kind in PICK_OVERLAYS:
+        return PICK_OVERLAYS[kind]
+    acts = g.legal_actions()
+    cards = [a for a in acts if a.get("card")]
+    if cards and all(a.get("card") or a.get("skip") for a in acts) and all(str(a["card"]) in g.cards for a in cards):
+        return CardPickOverlay
+    return PickOverlay
 
 
 class RestoredArrowsOverlay(CardGridOverlay):
@@ -2167,7 +2695,7 @@ class TeamDamageOverlay(Overlay):
             if not p.hand:
                 continue
             title = "%s (%d card%s)" % (p.name, len(p.hand), "" if len(p.hand) == 1 else "s")
-            items.append(make_button(title, (lambda idx: lambda s: self.screen.pick_team_seat(idx))(i), (0, 0, 10, 46)))
+            items.append(make_button(title, (lambda idx: lambda s: self.screen.pick_team_seat(idx))(i), (0, 0, 10, 46), False))
         items.append(make_button("Game menu", lambda s: self.screen._menu(s), (0, 0, 10, 36), False, 13))
         return items
 
@@ -2186,8 +2714,8 @@ class ChooseNextOverlay(Overlay):
         for a in g.legal_actions():
             if a["type"] == "choose_next":
                 i = a["player"]
-                title = "%s (%d cards)" % (g.players[i].name, len(g.players[i].hand))
-                items.append(make_button(title, (lambda idx: lambda s: self.screen.choose_next(idx))(i), (0, 0, 10, 46)))
+                title = "%s (%s)" % (g.players[i].name, cards_n(len(g.players[i].hand)))
+                items.append(make_button(title, (lambda idx: lambda s: self.screen.choose_next(idx))(i), (0, 0, 10, 46), False))
         return items
 
 
@@ -2224,25 +2752,36 @@ class GameMenuOverlay(Overlay):
             make_label("Game menu", (0, 0, 10, 32), 20, True, T.TEXT, ui.ALIGN_CENTER),
             make_button("Resume", lambda s: self.screen._back_to_game(), (0, 0, 10, 46)),
         ]
+        rows = []
+        self.gaps = {}               # the space under a view (by id), where it is not the usual 12pt
         if app.undo_stack:
-            items.append(make_button("Undo last action", self._undo, (0, 0, 10, 46), False))
+            rows.append(("Undo last action", self._undo, 16))
         if app.in_campaign:
-            items.append(make_button("Mission rules", lambda s: self.screen._show_overlay(RulesOverlay(self.screen)),
-                                     (0, 0, 10, 46), False))
-        items.append(make_button("Discard and reserve piles", lambda s: self.screen._show_piles(), (0, 0, 10, 46), False))
-        items.append(make_button("Game log", lambda s: self.screen._show_overlay(LogOverlay(self.screen)), (0, 0, 10, 46), False))
-        items.append(make_button("Save and go to menu", lambda s: (app.autosave(), app.show(MenuScreen(app))), (0, 0, 10, 46), False))
+            rows.append(("Mission rules", lambda s: self.screen._show_overlay(RulesOverlay(self.screen)), 16))
+        rows.append(("Discard and reserve piles", lambda s: self.screen._show_piles(), 16))
+        rows.append(("Game log", lambda s: self.screen._show_overlay(LogOverlay(self.screen)), 16))
+        rows.append(("Save and go to menu", lambda s: (app.autosave(), app.show(MenuScreen(app))), 16))
+        # the lesser entries as plain lines between scored rules
+        for i, (title, action, size) in enumerate(rows):
+            if i:
+                rule = veil.RoughRule(T.FRAME_QUIET, ("gm", i), frame=(0, 0, 10, 3))
+                self.gaps[id(rule)] = 2
+                items.append(rule)
+            b = make_button(title, action, (0, 0, 10, 40), False, size)
+            veil.dress_button(b, False, True, bare=True)
+            self.gaps[id(b)] = 2
+            items.append(b)
         if app.in_campaign:
             items.append(make_button("Abandon attempt (counts as a loss)", self._abandon_attempt, (0, 0, 10, 46), False, 14))
         else:
             items.append(make_button("Abandon game", self._abandon, (0, 0, 10, 46), False))
+        self.gaps[id(items[-2])] = 14
         return items
 
     def _undo(self, sender) -> None:
         app = self.screen.app
         if app.undo():
             self.screen.shown_player = None if (app.game.n_players > 1 and not app.game.config.open_hands) else app.game.deciding
-            self.screen.message_text = "Undone."
             self.screen.refresh(after_action=False)
 
     @ui.in_background
@@ -2309,6 +2848,8 @@ class RulesOverlay(Overlay):
         for v in list(self.panel.subviews):
             self.panel.remove_subview(v)
         self.panel.background_color = None
+        if hasattr(self.panel, "ghost"):
+            self.panel.ghost = True        # the rules card is the box
         app = self.screen.app
         pw = min(330, self.width - 2 * T.MARGIN)
         head, subtitle, text, corner = rules_card(app.campaign, self.screen.game)
@@ -2356,12 +2897,12 @@ def choice_icon(step: dict) -> list:
     kind = step.get("kind")
     if kind == "choice_suit":
         suit = str(step.get("suit", ""))
-        return [(SUIT_SYMBOL.get(suit, "★"), T.SUIT_COLOR.get(suit, T.ACCENT))]
+        return [(SUIT_SYMBOL.get(suit, "★"), T.CARD_INK)]
     if kind == "choice_mage_student":
-        return [(SUIT_SYMBOL["M"], T.SUIT_COLOR["M"])]
+        return [(SUIT_SYMBOL["M"], T.CARD_INK)]
     if kind == "choice_corrupt" or kind == "choice_rip":
-        return [("◆", T.CORRUPTED)]
-    return [("★", T.ACCENT)]
+        return [("◆", T.CARD_INK)]
+    return [("★", T.CARD_INK)]
 
 
 def choice_text(camp, step: dict) -> str:
@@ -2427,9 +2968,7 @@ def card_face(title: str, body: str, width: float, max_height: float, icon=None,
         sub.frame = (42, y, inner, sub.height)
         face.add_subview(sub)
         y += sub.height + 2
-    rule = ui.View(frame=(30, y + 6, width - 60, 1.5))
-    rule.background_color = edge
-    face.add_subview(rule)
+    face.panel_y = y + 3          # the text sits on a panel torn along its top
     y += 16
     bw = width - 44
     _, th = text_size(body, bw, body_size)        # wrapped at the label's own width
@@ -2451,6 +2990,178 @@ def card_face(title: str, body: str, width: float, max_height: float, icon=None,
     return face
 
 
+def special_title(specials: List[dict]) -> str:
+    """The button that opens the rules' special actions: "Flute" when they are all the solo
+    Kinfolk Flute's."""
+    return "Flute" if all(a.get("name") == "flute_store" for a in specials) else "Actions"
+
+
+def plain_rank(card: Card) -> str:
+    """A card named by its rank alone ("5", "A", "2/5"): where every card is a paladin, or
+    only the numbers count, the class symbol tells nothing."""
+    return "2/5" if card.has("twofive") else card.rank
+
+
+def shield_rows(g: Game) -> List[tuple]:
+    """(cards, value, counts, tag) for each paladin (Spades) play against the enemy, as
+    ``Game.shield`` counts them now: an enemy that gains paladin immunity mid-fight turns
+    the plain paladins already played "(immune)" (adding 0); a corrupted or restored
+    paladin, or a claimed Jester's attack, keeps its reduction (and says why)."""
+    rows = []
+    for p in g.plays:
+        if "S" not in p.suits:
+            continue
+        cards_ = [g.card(c) for c in p.card_ids]
+        # (a play whose cards have left play, into a mission zone, still counts)
+        text = " + ".join(plain_rank(c) for c in cards_) or "Gone from play"
+        counts = not g.rules.fixed_immunity(g, "S") and (p.jester or not g.rules.immune(g, "S", cards_))
+        tag = ""
+        if not counts:
+            tag = "immune"
+        elif p.jester:
+            tag = "Jester"
+        elif any("S" in c.suits and c.has("corrupted") for c in cards_):
+            tag = "corrupted"
+        elif any("S" in c.suits and c.has("restored") for c in cards_):
+            tag = "restored"
+        rows.append((text, p.value, counts, tag))
+    return rows
+
+
+# What each class power does, by name (the forecast's rows on the attack card)
+POWER_NAMES = {"H": "Heal", "D": "Draw", "C": "Double", "S": "Shield", "R": "Reaver", "G": "Guardian",
+               "U": "Druid", "T": "Chanter"}
+
+
+def forecast_rows(g: Game, pv: dict) -> List[tuple]:
+    """(name, value) rows for what the selected cards would do: the attack, each class
+    power (or "immune"), the damage, the enemy's health after it and what is suffered. A
+    number that hangs on a face-down card is "?", one that follows from a value declared
+    later ends with "?" too."""
+    q = "?" if pv.get("decision_kind") in ("declare_value", "declare_class") else ""
+    rows = [("Attack", num(pv.get("attack")) + q)]
+    for suit, ev in pv["powers"].items():
+        name = POWER_NAMES.get(suit)
+        if name is None:
+            continue
+        if "immune" in ev and ev["immune"] is None:
+            value = "?"
+        elif ev.get("immune"):
+            value = "immune"
+        elif ev.get("uncertain") and suit in ("H", "D", "S", "R"):
+            value = "?"                 # how much hangs on a face-down card
+        elif suit == "H":
+            value = "%d" % ev.get("healed", 0)
+        elif suit == "D":
+            value = "%d" % len(ev.get("drawn", []))
+        elif suit == "C":
+            value = "×2"
+        elif suit == "S":
+            value = "+%d" % ev.get("shield", 0)
+        elif suit == "R":
+            value = "+%d ×2" % ev.get("added", 0)
+        else:
+            value = "yes"
+        rows.append((name, value))
+    rows.append(("Damage", num(pv.get("damage")) + q))
+    if pv.get("exact"):
+        health = "exact" + q
+    elif pv.get("defeats"):
+        health = "0" + q
+    elif pv.get("defeats") is None or pv.get("enemy_hp_after") is None:
+        health = "?"
+    else:
+        health = "%d%s" % (pv["enemy_hp_after"], q)
+    rows.append(("Enemy health", health))
+    suffer = pv.get("suffer")
+    if suffer is None and not pv.get("uncertain") and pv.get("defeats") is False:
+        suffer = pv.get("enemy_attack_after")
+    rows.append(("You suffer", num(suffer) + (q if suffer is not None else "")))
+    return rows
+
+
+def attack_face(g: Game, pv: Optional[dict], width: float, max_height: float):
+    """The attack's card: the enemy's attack (printed, the mission's bonus, a multiplier)
+    beside the players' shield (each paladin play), what is suffered, and with cards
+    selected what the play would do, as numbers."""
+    from .widgets import PlayingCardFace, card_color
+    e = g.enemy
+    card = g.card(e.card_id)
+    col = card_color(card)
+    face = PlayingCardFace(col, [(card.rank, col)])
+    ink, muted = T.CARD_INK, T.CARD_INK_MUTED
+    y = 22.0
+    face.add_subview(make_label("Attack", (42, y, width - 84, 26), 20, True, ink, ui.ALIGN_CENTER))
+    y += 26
+    face.add_subview(fit_label(e.name, width - 84, 12, False, muted, ui.ALIGN_CENTER))
+    face.subviews[-1].frame = (42, y, width - 84, 18)
+    y += 22
+    face.panel_y = y - 1
+    y += 10
+    gap = 14.0
+    cw = (width - 44 - gap) / 2.0
+    bonus = g.rules.attack_bonus(g)
+    mult = g.rules.attack_multiplier(g)
+    left = [("Printed", "%d" % e.attack, ink)]
+    if bonus:
+        left.append(("Mission", "%+d" % bonus, ink))
+    if mult != 1:
+        left.append(("Doubled" if mult == 2 else "Multiplied", "×%d" % mult, ink))
+    # each paladin play with its tag under its cards (the value column is narrow)
+    right = [(text + (" (%s)" % tag if tag else ""), "%d" % v if counts else "0", ink if counts else muted)
+             for text, v, counts, tag in shield_rows(g)]
+    if len(right) > 5:
+        hidden = len(right) - 4
+        right = right[-4:] + [("%d more" % hidden, "", muted)]
+    if not right:
+        right = [("None yet", "", muted)]
+    total_atk = (e.attack + bonus) * mult
+
+    def row(x: float, yy: float, w: float, name: str, value: str, c: str) -> float:
+        # the name wraps onto more lines rather than lose its end
+        _, nh = text_size(name, w - 52, 14)
+        nh = max(20.0, float(nh) + 2)
+        face.add_subview(make_label(name, (x, yy, w - 50, nh), 14, False, c, ui.ALIGN_LEFT, 0))
+        face.add_subview(make_label(value, (x + w - 60, yy, 60, 20), 14, True, c, ui.ALIGN_RIGHT))
+        return yy + nh + 1
+
+    def column(x: float, head: str, rows: List[tuple], total: str) -> float:
+        yy = y
+        face.add_subview(make_label(head, (x, yy, cw, 18), 12, True, muted, ui.ALIGN_CENTER))
+        yy += 22
+        for name, value, c in rows:
+            yy = row(x, yy, cw, name, value, c)
+        line = ui.View(frame=(x, yy + 2, cw, 1))
+        line.background_color = muted
+        face.add_subview(line)
+        yy += 6
+        face.add_subview(make_label(total, (x, yy, cw, 28), 22, True, ink, ui.ALIGN_CENTER))
+        return yy + 30
+
+    bottom = max(column(22, "ENEMY", left, "%d" % total_atk),
+                 column(22 + cw + gap, "SHIELD", right, ("−%d" % g.shield) if g.shield else "0"))
+    y = bottom + 6
+    d = g.decision or {}
+    if d.get("kind") == "team_discard":
+        # team damage is owed, whatever the enemy's attack and the shield
+        owed = "Team damage %d" % (int(d.get("damage", 0)) - int(d.get("paid", 0)))
+    else:
+        owed = "You suffer %d" % g.enemy_attack
+    face.add_subview(make_label(owed, (22, y, width - 44, 30), 22, True, T.DANGER, ui.ALIGN_CENTER))
+    y += 34
+    if pv:
+        face.add_subview(veil.RoughRule(T.RIM, "attack2", frame=(30, y - 1, width - 60, 3)))
+        y += 8
+        face.add_subview(make_label("THIS PLAY", (22, y, width - 44, 18), 12, True, muted, ui.ALIGN_CENTER))
+        y += 22
+        for name, value in forecast_rows(g, pv):
+            y = row(22, y, width - 44, name, value, ink)
+        y += 6
+    height = max(y + 40, min(width * 1.4, max_height))
+    face.frame = (0, 0, width, min(height, max(max_height, y + 40)))
+    return face
+
+
 class CardPopup(ui.View):
     """A pop-up drawn as a playing card (``card_face``: name and icon at the top, the text
     below) over a dimmed screen, with its buttons under the card. A button is (title,
@@ -2466,8 +3177,9 @@ class CardPopup(ui.View):
     closes it, never the end of a touch that began elsewhere (the tap that opened it)."""
 
     def __init__(self, title: str, text: str, buttons, icon=None, edge: str = "", subtitle: str = "",
-                 corner=None, dismissable: bool = False, **kw) -> None:
+                 corner=None, dismissable: bool = False, make_face=None, **kw) -> None:
         super().__init__(**kw)
+        self.make_face = make_face   # (width, max height) -> a face of its own instead of ``card_face``
         self.title_text = title
         self.body = text
         self.buttons = list(buttons)
@@ -2506,7 +3218,8 @@ class CardPopup(ui.View):
         pw = min(300, self.width - 2 * T.MARGIN)
         buttons_h = 58 * len(self.buttons)
         room = self.height - T.TOP_INSET - T.BOTTOM_INSET - buttons_h - 6
-        face = card_face(self.title_text, self.body, pw, room, self.icon, self.edge, self.subtitle, self.corner)
+        face = (self.make_face(pw, room) if self.make_face is not None else
+                card_face(self.title_text, self.body, pw, room, self.icon, self.edge, self.subtitle, self.corner))
         total = face.height + 12 + buttons_h
         x = (self.width - pw) / 2.0
         y = max(T.TOP_INSET, (self.height - total) / 2.0)
@@ -2558,6 +3271,9 @@ def show_card_popup(screen: ui.View, popup: CardPopup) -> CardPopup:
     """Lay ``popup`` over the whole of ``screen``'s app: on the root view, above the screen,
     where the screen rebuilding itself cannot take it away. ``App.show`` closes it."""
     host = screen.superview if screen.superview is not None else screen
+    app = getattr(screen, "app", None)
+    if app is not None and hasattr(app, "audio"):
+        app.audio.effect("popup")
     popup.frame = (0, 0, host.width, host.height)
     popup.layout()                  # built before it is added: a failure leaves nothing on screen
     host.add_subview(popup)
@@ -2606,6 +3322,11 @@ class LogOverlay(Overlay):
         ]
 
 
+def cards_n(n: int) -> str:
+    """ "1 card", "17 cards"."""
+    return "%d card%s" % (n, "" if n == 1 else "s")
+
+
 def deck_list_key(card: Card) -> tuple:
     """The order cards are listed in the deck list (and the piles viewer's reserve): by
     their first class (classless cards, a Jester among them, last), then by strength."""
@@ -2614,9 +3335,10 @@ def deck_list_key(card: Card) -> tuple:
 
 class PilesOverlay(Overlay):
     """The piles at a glance: the discard pile and the banished pile in order, the top card
-    first, and the reserve (tavern) deck sorted like the deck list (by class, then
-    strength; equal-looking cards by id), which shows what is left without giving its
-    order away. One pile at a time, picked with a segmented control."""
+    first, the reserve (tavern) deck sorted like the deck list (by class, then strength;
+    equal-looking cards by id), which shows what is left without giving its order away, and
+    the castle: every enemy of the game, the defeated ones greyed and the one faced marked.
+    One pile at a time, picked with a segmented control (or a tap on a pile on the table)."""
 
     columns = 5
     peekable = False   # not a choice: it closes with its own button
@@ -2637,36 +3359,47 @@ class PilesOverlay(Overlay):
         return list(g.tavern) + [c for i, p in enumerate(g.players) if i != me for c in p.hand]
 
     def piles(self, g: Game) -> List[tuple]:
-        """(key, segment title) of the piles to show."""
+        """(key, segment title) of the piles to show, as they lie on the table."""
         legacy = bool(getattr(g.rules, "legacy", False))
-        reserve = ("Unseen %d" % len(self.unseen(g)) if self.hidden_hands(g)
-                   else "%s %d" % ("Reserve" if legacy else "Tavern", len(g.tavern)))
-        out = [("discard", "Discard %d" % len(g.discard)), ("reserve", reserve)]
+        reserve = "Unseen" if self.hidden_hands(g) else ("Reserve" if legacy else "Tavern")
+        out = [("castle", "Castle"), ("reserve", reserve), ("discard", "Discard")]
         if legacy or g.banished:
-            out.append(("banished", "Banished %d" % len(g.banished)))
+            out.append(("banished", "Banished"))
         return out
+
+    def castle_state(self, g: Game) -> tuple:
+        """(the enemy deck in order, the defeated ids, the enemy faced)."""
+        deck = enemy_deck(g)
+        now = g.enemy.card_id if g.enemy is not None else None
+        waiting = set(g.castle)
+        return deck, set(c for c in deck if c not in waiting and c != now), now
 
     def pile_cards(self, g: Game) -> tuple:
         """(card ids in the order shown, the line under the control, a badge per id)."""
         legacy = bool(getattr(g.rules, "legacy", False))
+        if self.pile == "castle":
+            deck, defeated, now = self.castle_state(g)
+            note = "%d enem%s left after this one; the defeated are greyed." % (
+                len(g.castle), "y" if len(g.castle) == 1 else "ies")
+            return deck, note, ({now: "now"} if now else {})
         if self.pile == "reserve":
             name = "reserve deck" if legacy else "tavern deck"
             if self.hidden_hands(g):
                 ids = sorted(self.unseen(g), key=lambda c: (deck_list_key(g.card(c)), c))
                 note = ("Nothing you have not seen." if not ids else
-                        "The cards you have not seen: the %s and the other players' hands together, sorted like "
-                        "the deck list." % name)
+                        "%s you have not seen: the %s and the other players' hands together, sorted like "
+                        "the deck list." % (cards_n(len(ids)), name))
                 return ids, note, {}
             ids = sorted(g.tavern, key=lambda c: (deck_list_key(g.card(c)), c))
             note = ("The %s is empty." % name if not ids else
-                    "What is left in the %s, sorted like the deck list: its order stays hidden." % name)
+                    "%s left in the %s, sorted like the deck list: its order stays hidden." % (cards_n(len(ids)), name))
             return ids, note, {}
         if self.pile == "banished":
             ids = list(reversed(g.banished))          # the last banished is on top
-            note = "The banished pile is empty." if not ids else "In order, the top card first."
+            note = "The banished pile is empty." if not ids else "%s in order, the top card first." % cards_n(len(ids))
         else:
             ids = list(g.discard)                     # the first is the top card
-            note = "The discard pile is empty." if not ids else "In order, the top card first."
+            note = "The discard pile is empty." if not ids else "%s in order, the top card first." % cards_n(len(ids))
         return ids, note, ({ids[0]: "top"} if ids else {})
 
     def build(self) -> List[ui.View]:
@@ -2675,11 +3408,12 @@ class PilesOverlay(Overlay):
         keys = [k for k, _ in piles]
         if self.pile not in keys:
             self.pile = "discard"
-        seg = ui.SegmentedControl(frame=(0, 0, 10, 32))
+        seg = Segments(frame=(0, 0, 10, 36))
         seg.segments = [t for _, t in piles]
         seg.selected_index = keys.index(self.pile)
         seg.action = lambda s: self._switch(keys[s.selected_index])
         ids, note, badges = self.pile_cards(g)
+        defeated = self.castle_state(g)[1] if self.pile == "castle" else set()
         pw = self.text_width()
         cols = self.columns
         gap = 5.0
@@ -2690,8 +3424,9 @@ class PilesOverlay(Overlay):
         note_label = self.text(note, 12, color=T.MUTED, min_height=34)
         # the grid takes the room the screen has left and scrolls past it; it is as tall for
         # every pile (the biggest one's height), so switching piles does not move the panel
-        room = self.height - T.TOP_INSET - T.BOTTOM_INSET - 36 - 32 - note_label.height - 44 - 5 * 12 - 28
-        biggest = max(len(g.discard), len(self.unseen(g)) if self.hidden_hands(g) else len(g.tavern), len(g.banished), 1)
+        room = self.height - T.TOP_INSET - T.BOTTOM_INSET - 36 - seg.height - note_label.height - 44 - 5 * 12 - 28
+        biggest = max(len(g.discard), len(self.unseen(g)) if self.hidden_hands(g) else len(g.tavern), len(g.banished),
+                      len(enemy_deck(g)), 1)
         tallest = ((biggest + cols - 1) // cols) * (ch + gap)
         sv = ui.ScrollView(frame=(0, 0, pw, max(ch + gap, min(tallest, room))))
         sv.content_size = (pw, need + 4)
@@ -2702,6 +3437,8 @@ class PilesOverlay(Overlay):
             v.small = True
             v.touch_enabled = False
             v.badge = badges.get(cid, "")
+            v.shaded = cid in defeated            # a defeated enemy, greyed like the mercenary camp
+            v.selected = cid == badges.get("now") or badges.get(cid) == "now"   # the enemy faced
             v.frame = (c * (cw + gap), r * (ch + gap), cw, ch)
             sv.add_subview(v)
             self.card_views[cid] = v
@@ -2714,6 +3451,45 @@ class PilesOverlay(Overlay):
         self.layout()
 
 
+class CardListOverlay(Overlay):
+    """Every card in one of the table's rows (the mission zone, the cards played against
+    the enemy), the oldest first: what a full row hides behind its card back."""
+
+    columns = 5
+    peekable = False   # not a choice: it closes with its own button
+
+    def __init__(self, screen: "GameScreen", title: str, card_ids: Sequence[str], **kw) -> None:
+        super().__init__(screen, **kw)
+        self.title = title
+        self.card_ids = list(card_ids)
+
+    def build(self) -> List[ui.View]:
+        g = self.screen.game
+        pw = self.text_width()
+        cols = self.columns
+        gap = 5.0
+        cw = (pw - gap * (cols - 1)) / cols
+        ch = cw * 1.42
+        rows = (len(self.card_ids) + cols - 1) // cols
+        need = rows * (ch + gap)
+        room = self.height - T.TOP_INSET - T.BOTTOM_INSET - 36 - 44 - 4 * 12 - 28
+        sv = ui.ScrollView(frame=(0, 0, pw, max(ch + gap, min(need, room))))
+        sv.content_size = (pw, need + 4)
+        self.card_views = {}
+        for i, cid in enumerate(self.card_ids):
+            r, c = divmod(i, cols)
+            v = CardView(g.card(cid))
+            v.small = True
+            v.touch_enabled = False
+            v.frame = (c * (cw + gap), r * (ch + gap), cw, ch)
+            sv.add_subview(v)
+            self.card_views[cid] = v
+        return [make_label("%s · %d" % (self.title, len(self.card_ids)), (0, 0, 10, 36), 20, True, T.ACCENT,
+                           ui.ALIGN_CENTER),
+                sv,
+                make_button("Back", lambda s: self.screen._back_to_game(), (0, 0, 10, 44))]
+
+
 class ClassChoiceOverlay(Overlay):
     """Legacy solo: the Jester attacks as an 8 of a chosen class."""
 
@@ -2724,23 +3500,72 @@ class ClassChoiceOverlay(Overlay):
         ]
         for s in BASIC_SUITS:
             title = "%s %s" % (SUIT_SYMBOL[s], CLASS_NAME[s])
-            items.append(make_button(title, (lambda suit: lambda b: self.screen._act(lambda: self.screen.game.use_solo_jester({"suit": suit})))(s), (0, 0, 10, 46)))
+            items.append(make_button(title, (lambda suit: lambda b: self.screen._act(lambda: self.screen.game.use_solo_jester({"suit": suit})))(s), (0, 0, 10, 46), False))
         items.append(make_button("Cancel", lambda b: self.screen.refresh(after_action=False), (0, 0, 10, 44), False))
         return items
 
 
-class SpecialOverlay(Overlay):
-    """Relic and mission actions offered by the rules."""
+class SpecialOverlay(CardGridOverlay):
+    """Relic actions the rules offer outside a decision: the solo Kinfolk Flute. The hand as
+    a grid, the cards that may go on the flute bright and the rest dimmed, the cards already
+    on it in a row above; a tap picks a card and the button under the grid stores it (a 2/5
+    gets a button for each value the flute takes). Back closes it. An action that is not
+    about a card of the hand is a button of its own."""
 
     peekable = False   # not a choice: it closes with its own button
+    single = True
+    menu_button = False
+    columns = 5
 
-    def build(self) -> List[ui.View]:
-        g = self.screen.game
-        items: List[ui.View] = [make_label("Actions", (0, 0, 10, 32), 20, True, T.TEXT, ui.ALIGN_CENTER)]
-        for a in g.rules.special_actions(g):
-            items.append(make_button(a.get("label", a.get("name", "?")), (lambda act: lambda b: self.screen._act(lambda: g.special(act)))(a), (0, 0, 10, 46)))
-        items.append(make_button("Back", lambda b: self.screen.refresh(after_action=False), (0, 0, 10, 44), False))
-        return items
+    def specials(self, g: Game) -> List[dict]:
+        return g.rules.special_actions(g)
+
+    def flute_only(self, g: Game) -> bool:
+        sp = self.specials(g)
+        return bool(sp) and all(a.get("name") == "flute_store" for a in sp)
+
+    def heading(self, g: Game, d: dict) -> tuple:
+        if not self.flute_only(g):
+            return ("Actions", "")
+        flute = [c for c in g.extra.get("flute", []) if c in g.cards]
+        if flute:
+            what = "another %d from your hand here (it holds one strength)" % g.rules.card_strength(g, g.card(flute[0]))
+        else:
+            what = "a 2, 3, 4 or 5 from your hand here"
+        return ("Kinfolk Flute", "Once a turn, store %s. A kinfolk attack may use its cards as though they were "
+                                 "in your hand." % what)
+
+    def extra_head(self, g: Game, d: dict) -> List[ui.View]:
+        flute = [g.card(c) for c in g.extra.get("flute", []) if c in g.cards]
+        if not flute:
+            return []
+        strip = CardStrip(frame=(0, 0, 10, 84))
+        strip.set_cards(flute, "On the flute")
+        return [strip]
+
+    def card_ids(self, g: Game, d: dict) -> List[str]:
+        return list(g.active_player.hand)
+
+    def dimmed_ids(self, g: Game, d: dict) -> List[str]:
+        can = set(str(a["card"]) for a in self.specials(g) if a.get("card"))
+        return [c for c in self.card_ids(g, d) if c not in can]
+
+    def buttons(self, g: Game, d: dict) -> List[ui.View]:
+        sp = self.specials(g)
+        card_acts = [a for a in sp if a.get("card")]
+        chosen = [a for a in card_acts if self.picked and str(a["card"]) == self.picked[0]]
+        out: List[ui.View] = []
+        for a in chosen:
+            out.append(make_button(a.get("label", a.get("name", "?")), (lambda act: lambda b: self.screen._act(lambda: g.special(act)))(a), (0, 0, 10, 46)))
+        if card_acts and not chosen:
+            b = make_button("Choose a card to store" if self.flute_only(g) else "Choose a card", lambda s: None, (0, 0, 10, 46))
+            set_enabled(b, False)
+            out.append(b)
+        for a in sp:
+            if not a.get("card"):
+                out.append(make_button(a.get("label", a.get("name", "?")), (lambda act: lambda b: self.screen._act(lambda: g.special(act)))(a), (0, 0, 10, 46)))
+        out.append(make_button("Back", lambda b: self.screen.refresh(after_action=False), (0, 0, 10, 44), False))
+        return out
 
 
 class CampaignResultOverlay(Overlay):
@@ -2811,7 +3636,7 @@ class CampaignScreen(Screen):
         bw = min(320, w - 2 * m)
         x = (w - bw) / 2
         if camp.finished:
-            self.add_subview(make_label("Campaign complete!", (m, y, w - 2 * m, 30), 18, True, T.OK, ui.ALIGN_CENTER))
+            self.add_subview(make_label("Campaign complete!", (m, y, w - 2 * m, 30), 18, True, T.BRIGHT, ui.ALIGN_CENTER))
             y += 34
             record = camp.evergreen or {}
             self.add_subview(make_label("Evergreen mode (pack E): %d mission%s played, %d won." % (
@@ -2822,7 +3647,8 @@ class CampaignScreen(Screen):
                 self.add_subview(make_button("Continue attempt", lambda s: app.resume_attempt(), (x, y, bw, 46)))
                 y += 54
             # Pack E: Evergreen mode, generated missions with the finished party deck
-            self.add_subview(make_button("Evergreen mission", lambda s: app.show(EvergreenScreen(app)), (x, y, bw, 46)))
+            self.add_subview(make_button("Evergreen mission", lambda s: app.show(EvergreenScreen(app)), (x, y, bw, 46),
+                                         not store.has_attempt(camp.slot)))
             y += 54
         else:
             self.add_subview(make_label("Mission %d · %s" % (camp.mission, info["title"]), (m, y, w - 2 * m, 28), 18, True, T.ACCENT))
@@ -2875,9 +3701,14 @@ class CampaignScreen(Screen):
             ("Progress", lambda s: app.show(ProgressScreen(app))),
             ("Lore", lambda s: app.show(LoreScreen(app, local=True))),
         ]
-        for title, action in buttons:
-            self.add_subview(make_button(title, action, (x, y, bw, row_h), False))
-            y += row_h + gap
+        # the hub's lesser entries as plain lines between scored rules, as on the menu
+        for i, (title, action) in enumerate(buttons):
+            if i:
+                self.add_subview(veil.RoughRule(T.FRAME_QUIET, ("hub", i), frame=(x + bw * 0.2, y - 2, bw * 0.6, 3)))
+            b = make_button(title, action, (x, y, bw, row_h), False)
+            veil.dress_button(b, False, True, bare=True)
+            self.add_subview(b)
+            y += row_h + 2
 
 
     @shows_errors("Opening the reward")
@@ -2909,6 +3740,8 @@ class MapScreen(Screen):
 
     STOPS = [(0.14, 0.92), (0.40, 0.86), (0.70, 0.84), (0.86, 0.72), (0.62, 0.64), (0.32, 0.60),
              (0.14, 0.48), (0.40, 0.42), (0.70, 0.40), (0.84, 0.28), (0.56, 0.20), (0.26, 0.12)]
+    # each stop's title above (True) or below its tile, so no two collide on a small phone
+    LABEL_ABOVE = (True, True, False, True, True, False, True, True, False, True, True, True)
 
     def __init__(self, app: "App", **kw) -> None:
         super().__init__(app, **kw)
@@ -2958,8 +3791,7 @@ class _MapCanvas(ui.View):
     def __init__(self, screen: MapScreen, **kw) -> None:
         super().__init__(**kw)
         self.screen = screen
-        self.background_color = "#1f2a26"
-        self.corner_radius = 14
+        self.background_color = None
 
     def _points(self):
         w, h = self.width, self.height
@@ -2968,43 +3800,40 @@ class _MapCanvas(ui.View):
     def draw(self) -> None:
         camp = self.screen.app.campaign
         pts = self._points()
-        # terrain hint: a few soft shapes
-        ui.set_color("#26332e")
-        ui.Path.oval(self.width * 0.05, self.height * 0.55, self.width * 0.5, self.height * 0.3).fill()
-        ui.Path.oval(self.width * 0.45, self.height * 0.08, self.width * 0.5, self.height * 0.32).fill()
-        ui.set_color("#2b3c55")
-        ui.Path.oval(self.width * 0.55, self.height * 0.56, self.width * 0.42, self.height * 0.2).fill()
-        # route
-        route = ui.Path()
-        route.line_width = 3
-        route.move_to(*pts[0])
-        for p in pts[1:]:
-            route.line_to(*p)
-        ui.set_color("#6b5d3a")
-        route.stroke()
+        # the route scored across the fog (paler where it has been walked), each stop a number
+        # tile: lit where the mission is won, a pale tile where it is now, quiet ahead
+        for i in range(len(pts) - 1):
+            (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+            n = max(2, int(math.hypot(x1 - x0, y1 - y0) / 6.0))
+            r = veil.rng(("route", i))
+            line = [(x0 + (x1 - x0) * k / float(n) + r.uniform(-0.6, 0.6),
+                     y0 + (y1 - y0) * k / float(n) + r.uniform(-0.6, 0.6)) for k in range(n + 1)]
+            walked = camp is not None and (i + 2 in camp.completed or i + 2 == camp.mission)
+            veil.polyline(line, T.RIM if walked else T.FRAME_QUIET, 1.6)
         for i, (x, y) in enumerate(pts):
             n = i + 1
-            r = 15
-            if camp is not None and n in camp.completed:
-                fill, ring, txt = T.ACCENT, T.ACCENT, T.BG
-            elif camp is not None and n == camp.mission and not camp.finished:
-                fill, ring, txt = T.PANEL, T.ACCENT, T.TEXT
-            else:
-                fill, ring, txt = "#2a2f3a", "#4a5060", T.MUTED
+            s = 28
+            done = camp is not None and n in camp.completed
+            now = camp is not None and n == camp.mission and not camp.finished
             if self.screen.selected == n:
+                sel = ui.Path.rect(x - s / 2.0 - 4, y - s / 2.0 - 4, s + 8, s + 8)
+                sel.line_width = 1.5
+                ui.set_color(T.BRIGHT)
+                sel.stroke()
+            if now:
                 ui.set_color(T.TEXT)
-                ui.Path.oval(x - r - 4, y - r - 4, 2 * r + 8, 2 * r + 8).stroke()
-            ui.set_color(fill)
-            ui.Path.oval(x - r, y - r, 2 * r, 2 * r).fill()
-            ring_path = ui.Path.oval(x - r, y - r, 2 * r, 2 * r)
-            ring_path.line_width = 2
-            ui.set_color(ring)
-            ring_path.stroke()
-            ui.draw_string(str(n), (x - r, y - 9, 2 * r, 18), (T.FONT_BOLD, 13), txt, ui.ALIGN_CENTER)
+                ui.Path.rounded_rect(x - s / 2.0 - 2, y - s / 2.0 - 2, s + 4, s + 4, 3).fill()
+                ui.draw_string(str(n), (x - s / 2.0, y - s * 0.4, s, s * 0.8), (T.FONT_BOLD, s * 0.58), T.BG,
+                               ui.ALIGN_CENTER)
+            else:
+                veil.number_tile(x - s / 2.0, y - s / 2.0, s, str(n), done, ink=T.BTN_TEXT if done else T.MUTED)
             if camp is not None and camp.revealed(n):
                 title = mission_info(n)["title"]
-                ty = y + r + 2 if i % 2 == 0 else y - r - 16
-                ui.draw_string(title, (x - 60, ty, 120, 16), (T.FONT, 10), T.MUTED, ui.ALIGN_CENTER)
+                ty = y - s / 2.0 - 19 if MapScreen.LABEL_ABOVE[i] else y + s / 2.0 + 3
+                tw = ui.measure_string(title, 0, (T.FONT_ITALIC, 11))[0]
+                ui.set_color((0, 0, 0, 0.7))          # the route never runs through the letters
+                ui.Path.rounded_rect(x - tw / 2.0 - 4, ty + 1, tw + 8, 15, 3).fill()
+                ui.draw_string(title, (x - 60, ty, 120, 16), (T.FONT_ITALIC, 11), T.TEXT, ui.ALIGN_CENTER)
 
     def touch_ended(self, touch) -> None:
         x, y = touch.location
@@ -3057,8 +3886,8 @@ def mercenary_text(merc: dict, card: Card, evergreen: bool) -> str:
 
 class MercenaryScreen(Screen):
     """The mercenary camp: every mercenary as a playing card, shaded while it waits in the
-    box, its cost in bright gold coins down the right side; the hired ones are bright with
-    the gold selection border. A tap opens the mercenary's card (``CardPopup``) to hire it,
+    box, its cost in silver coins down the right side; the hired ones are bright with
+    the white selection border. A tap opens the mercenary's card (``CardPopup``) to hire it,
     or, after a failure, to swap a hired one for another of the same cost. ``evergreen``:
     Evergreen boon 24's five coins for the drawn setup (no swaps). ``back``: where Back
     goes: the deck list (default), the game menu or the Evergreen screen."""
@@ -3119,8 +3948,8 @@ class MercenaryScreen(Screen):
         if self.swapping is not None and self.swapping in hired and not self.evergreen:
             cur = by_id(self.swapping)
             candidates = [o["id"] for o in camp.swappable(self.swapping)]
-            lab = fit_label("Swap %s: tap a mercenary of the same cost (gold border)." % cur["name"], tw - 96, 13, True,
-                            T.OK, ui.ALIGN_LEFT)
+            lab = fit_label("Swap %s: tap a mercenary of the same cost (white border)." % cur["name"], tw - 96, 13, True,
+                            T.TEXT, ui.ALIGN_LEFT)
             lab.frame = (m, y, tw - 96, max(36, lab.height))
             self.add_subview(lab)
             self.add_subview(make_button("Cancel", lambda s: self._cancel_swap(), (w - m - 86, y + 2, 86, 32), False, 13))
@@ -3139,7 +3968,7 @@ class MercenaryScreen(Screen):
             v.frame = (col * (cw + gap), r * (ch + gap), cw, ch)
             v.coins = int(merc["cost"])
             v.shaded = mid not in hired
-            # gold border: the hired mercenaries, or while swapping only the ones that can be taken
+            # white border: the hired mercenaries, or while swapping only the ones that can be taken
             v.selected = (mid in candidates) if self.swapping is not None else (mid in hired)
             if self.swapping is not None and mid != self.swapping and mid not in candidates:
                 v.alpha = 0.4
@@ -3217,6 +4046,7 @@ class MercenaryScreen(Screen):
             import console
             console.hud_alert(str(e), "error")
             return
+        self.app.audio.effect("coin")
         try:
             self.app.save_campaign()
         finally:
@@ -3289,7 +4119,7 @@ class EvergreenScreen(Screen):
             options = record.get("options") or {}
             for key, label in (("extra_red", "Swap a grey bane for a second red bane"), ("extra_bane", "Add another bane")):
                 self.add_subview(make_label(label, (m, y + 4, w - 2 * m - 60, 24), 13, False, T.TEXT))
-                sw = ui.Switch(frame=(w - m - 51, y, 51, 31))
+                sw = Toggle(frame=(w - m - 51, y, 51, 31))
                 sw.value = bool(options.get(key, False))
                 sw.action = (lambda k: lambda s: self._set_option(k, s.value))(key)
                 self.add_subview(sw)
@@ -3316,11 +4146,11 @@ class EvergreenScreen(Screen):
         yy = 0
         tw = w - 2 * m - 8
         loc = setup["location"]
-        yy = self._card_block(sv, yy, tw, "Location %s: the %s" % (loc["id"], loc["name"]), self._location_text(loc), T.ACCENT)
+        yy = self._card_block(sv, yy, tw, "Location %s: the %s" % (loc["id"], loc["name"]), self._location_text(loc), T.BRIGHT)
         for b in setup["banes"]:
-            yy = self._card_block(sv, yy, tw, "Bane %d: %s (%s)" % (b["n"], b["name"], self.TIER_LABEL.get(b["tier"], b["tier"])), b["text"], T.DANGER)
+            yy = self._card_block(sv, yy, tw, "☠ Bane %d: %s (%s)" % (b["n"], b["name"], self.TIER_LABEL.get(b["tier"], b["tier"])), b["text"], T.TEXT)
         for b in setup["boons"]:
-            yy = self._card_block(sv, yy, tw, "Boon %d: %s (%s)" % (b["n"], b["name"], self.TIER_LABEL.get(b["tier"], b["tier"])), b["text"], T.OK)
+            yy = self._card_block(sv, yy, tw, "✦ Boon %d: %s (%s)" % (b["n"], b["name"], self.TIER_LABEL.get(b["tier"], b["tier"])), b["text"], T.TEXT)
         sv.content_size = (w - 2 * m, yy + 20)
         self.add_subview(sv)
 
@@ -3395,7 +4225,9 @@ class ChoiceScreen(Screen):
         y += 60
         options = [str(o) for o in step.get("options", [])]
         for o in options:
-            b = make_button(titles.get(o, o), (lambda opt: lambda s: self._pick_option(opt))(o), (m, y, w - 2 * m, 44), self.chosen == o)
+            b = make_button(titles.get(o, o), (lambda opt: lambda s: self._pick_option(opt))(o), (m, y, w - 2 * m, 44), False)
+            if self.chosen == o:
+                set_enabled(b, True, False, chosen=True)
             self.add_subview(b)
             y += 52
         set_enabled(self.confirm_btn, self.chosen in options)
@@ -3484,7 +4316,7 @@ class ChoiceScreen(Screen):
                 b = make_button(CLASS_NAME[s], (lambda c, k: lambda btn: self._set_class(c, k))(cid, s),
                                 (x, y + (row_h - 40) / 2, bw, 40), picked, 12)
                 blocked = s in d.get("suits", []) or (s in used and used[s] != cid)
-                set_enabled(b, not blocked)
+                set_enabled(b, not blocked, False, chosen=picked)
                 self.add_subview(b)
                 x += bw + 6
             y += row_h + 10
@@ -3528,7 +4360,7 @@ class ChoiceScreen(Screen):
 class PartyScreen(Screen):
     """The deck list: the relics (a row of cards; a tap opens the relic's card), the
     mercenaries hired and the mercenary camp, Gøran's beasts (all four; a tap chooses the
-    one the next attempt takes, shown with the gold selection border), then the party."""
+    one the next attempt takes, shown with the white selection border), then the party."""
 
     def layout(self) -> None:
         if not hasattr(self, "app"):
@@ -3689,7 +4521,7 @@ class PartyScreen(Screen):
     @shows_errors("Choosing the beast")
     def _toggle_beast(self, beast_id: str) -> None:
         """Choose (or, tapped again, drop) the beast the next attempt takes; the cards show
-        the choice with the gold selection border."""
+        the choice with the white selection border."""
         camp = self.app.campaign
         if camp is None or store.has_attempt(camp.slot):
             return
@@ -3708,12 +4540,11 @@ class PartyScreen(Screen):
         from regicide.campaign.relics import RELICS
         camp = self.app.campaign
         r = RELICS.get(relic_id, {})
-        color = str(r.get("color", T.ACCENT))
         side = "solo side" if camp.players == 1 else "side for two or more players"
         popup = CardPopup(relic_name(relic_id), relic_text(relic_id, camp.players),
                           [("Close", lambda s: popup.close(), False)],
-                          icon=[(str(r.get("symbol", "?")), color)], edge=color, subtitle="Relic · %s" % side,
-                          dismissable=True)
+                          icon=[(str(r.get("symbol", "?")), T.CARD_INK)], edge=T.ACCENT,
+                          subtitle="Relic · %s" % side, dismissable=True)
         show_card_popup(self, popup)
 
 
@@ -3721,9 +4552,7 @@ class PartyScreen(Screen):
 def describe_preview(g: Game, pv: dict) -> str:
     """A forecast in words. A number that depends on a card still face down (or a coming
     shuffle) is a "?": the forecast never tells what such a card is."""
-    def n(v) -> str:
-        return "?" if v is None else "%d" % v
-
+    n = num
     parts: List[str] = []
     for suit, ev in pv["powers"].items():
         sym = SUIT_SYMBOL.get(suit, suit)
@@ -3811,317 +4640,6 @@ def describe_preview(g: Game, pv: dict) -> str:
     return prefix + s
 
 
-def describe_events(g: Game) -> str:
-    parts: List[str] = []
-    for ev in g.last_events:
-        t = ev["t"]
-        if t == "power":
-            sym = SUIT_SYMBOL.get(ev["suit"], ev["suit"])
-            if ev.get("immune"):
-                parts.append("%s immune" % sym)
-            elif "healed" in ev:
-                parts.append("%s healed %d" % (sym, ev["healed"]))
-            elif "drawn" in ev:
-                parts.append("%s drew %d" % (sym, len(ev["drawn"])))
-            elif ev["suit"] == "R" and ev.get("doubled"):
-                parts.append("%s +%d, doubled" % (sym, int(ev.get("added", 0))))
-            elif ev.get("doubled"):
-                parts.append("%s doubled" % sym)
-            elif "shield" in ev:
-                parts.append("%s shield +%d" % (sym, ev["shield"]))
-            elif ev["suit"] == "G":
-                parts.append("%s no damage this turn" % sym)
-        elif t == "damage":
-            parts.append("%d damage" % ev["amount"])
-        elif t == "carry_damage":
-            parts.append("%d carry-over damage to the next enemy." % ev["amount"])
-        elif t == "defeat":
-            plan = ev.get("plan") or {}
-            if ev["exact"] and plan.get("enemy_to") == "tavern_top":
-                parts.append("Exact kill! Enemy to the tavern.")
-            elif ev["exact"]:
-                parts.append("Exact kill!")
-            else:
-                parts.append("Enemy defeated!")
-        elif t == "reveal":
-            parts.append("%s appears." % ev["enemy"]["name"])
-        elif t == "jester":
-            parts.append("Jester cancels the immunity.")
-        elif t == "yield":
-            parts.append("Yielded.")
-        elif t == "solo_jester":
-            parts.append("Jester power: new hand (%d left)." % ev["remaining"])
-        elif t == "suffer":
-            parts.append("Discarded %d to suffer %d." % (ev["paid"], ev["damage"]))
-        elif t == "no_damage":
-            parts.append("Guardian: no damage this turn." if ev.get("guardian") else "No damage to suffer.")
-        elif t == "decide" and ev.get("kind") == "flute_add":
-            parts.append("Kinfolk Flute: %s may add %ss." % (g.players[int(ev["player"])].name, ev.get("strength")))
-        elif t == "add_to_play" and ev.get("source") != "mage":
-            parts.append("%s adds %s (attack %d)." % (
-                g.players[int(ev["player"])].name, " + ".join(g.card(c).label() for c in ev["cards"]), ev["value"]))
-        elif t == "flute_pass":
-            parts.append("%s adds nothing." % g.players[int(ev["player"])].name)
-        elif t == "mage_peek":
-            n = int(ev.get("count", 0))
-            if n:
-                parts.append("Mage: %s looks at %d card%s from the reserve." % (
-                    g.players[int(ev["player"])].name, n, "" if n == 1 else "s"))
-            else:
-                parts.append("Mage: the reserve deck is empty.")
-        elif t == "mage_pick":
-            parts.append("%s adds %s to the attack (Mage, strength %d)." % (
-                g.players[int(ev["player"])].name, g.card(ev["card"]).label(), int(ev["value"])))
-            if ev.get("discarded"):
-                parts.append("%s to the discard pile." % " + ".join(g.card(c).label() for c in ev["discarded"]))
-        elif t == "mage_skip":
-            if ev.get("discarded"):
-                parts.append("Mage: nothing may join the attack; %s to the discard pile." % (
-                    " + ".join(g.card(c).label() for c in ev["discarded"])))
-            else:
-                parts.append("Mage: nothing to add.")
-        elif t == "decide" and ev.get("kind") == "emblem_keep":
-            parts.append("Azure Emblem: keep one of the other revealed cards on top of the reserve?")
-        elif t == "emblem_keep":
-            parts.append("Azure Emblem: %s goes back on top of the reserve." % g.card(ev["card"]).label())
-            if ev.get("discarded"):
-                parts.append("%s to the discard pile." % " + ".join(g.card(c).label() for c in ev["discarded"]))
-        elif t == "emblem_skip":
-            parts.append("Azure Emblem: nothing kept%s." % (
-                "; %s to the discard pile" % " + ".join(g.card(c).label() for c in ev["discarded"]) if ev.get("discarded") else ""))
-        elif t == "decide" and ev.get("kind") == "emblem_place":
-            parts.append("Azure Emblem: %s may place a card on the reserve." % g.players[int(ev["player"])].name)
-        elif t == "emblem_place":
-            parts.append("%s places a card on top of the reserve (Azure Emblem)." % g.players[int(ev["player"])].name)
-        elif t == "emblem_pass":
-            parts.append("%s places nothing." % g.players[int(ev["player"])].name)
-        elif t == "zone_add":
-            parts.append("%s goes into the mission zone." % g.card(ev["card"]).label())
-        elif t == "decide" and ev.get("kind") == "zone_rescue":
-            parts.append("Exact kill: choose a mission zone card to rescue.")
-        elif t == "zone_rescue":
-            parts.append("%s rescued to the discard pile." % g.card(ev["card"]).label())
-        elif t == "zone_cleared":
-            where = {"banish": "banished", "banish_shuffle": "shuffled into the banished pile"}.get(str(ev.get("to")), "discarded")
-            parts.append("Mission zone %s (%d card%s)." % (where, len(ev["cards"]), "" if len(ev["cards"]) == 1 else "s"))
-        elif t == "decide" and ev.get("kind") == "whistle_take":
-            parts.append("Scarlet Whistle: add %s from the discard pile?" % g.card(ev["card"]).label())
-        elif t == "decide" and ev.get("kind") == "whistle_add":
-            parts.append("Scarlet Whistle: %s may add a card." % g.players[int(ev["player"])].name)
-        elif t == "whistle_take":
-            parts.append("%s adds %s from the discard pile (Scarlet Whistle, attack %d)." % (
-                g.players[int(ev["player"])].name, g.card(ev["card"]).label(), int(ev["value"])))
-        elif t == "whistle_skip":
-            parts.append("Scarlet Whistle: nothing taken.")
-        elif t == "whistle_pass":
-            parts.append("%s adds nothing." % g.players[int(ev["player"])].name)
-        elif t == "decide" and ev.get("kind") == "reaver_count":
-            parts.append("Reaver: how many cards to reveal?")
-        elif t == "reaver_reveal":
-            parts.append("Reaver: %s revealed." % " + ".join(g.card(c).label() for c in ev["revealed"]))
-        elif t == "reaver_pick":
-            parts.append("Reaver: +%d from %s, damage doubled to %d; %s banished." % (
-                int(ev["added"]), g.card(ev["card"]).label(), int(ev["damage"]),
-                " + ".join(g.card(c).label() for c in ev["banished"])))
-        elif t == "decide" and ev.get("kind") == "discard_order":
-            parts.append("What order? The other revealed cards go to the discard pile.")
-        elif t == "discard_order":
-            parts.append("%s to the discard pile, %s on top." % (
-                " + ".join(g.card(c).label() for c in ev["cards"]), g.card(ev["cards"][-1]).label()))
-        elif t == "decide" and ev.get("kind") == "reaver_order":
-            parts.append("What order? The revealed cards are banished.")
-        elif t == "reaver_order":
-            parts.append("%s on top of the banished pile." % g.card(ev["cards"][-1]).label())
-        elif t == "decide" and ev.get("kind") in ("played_discard_order", "played_banish_order"):
-            parts.append("What order? The played cards go to the %s pile." % (
-                "discard" if ev["kind"] == "played_discard_order" else "banished"))
-        elif t == "cleanup_order":
-            parts.append("%s ends on top of the %s pile." % (g.card(ev["cards"][-1]).label(), ev.get("pile", "discard")))
-        # the answers to the top-card questions of games saved before the order questions
-        elif t == "cleanup_top":
-            parts.append("%s on top of the discard pile." % g.card(ev["card"]).label())
-        elif t == "discard_top":
-            parts.append("%s to the discard pile, %s on top." % (
-                " + ".join(g.card(c).label() for c in ev.get("discarded", [])), g.card(ev["card"]).label()))
-        elif t == "banish_top":
-            parts.append("%s on top of the banished pile." % g.card(ev["card"]).label())
-        elif t == "decide" and ev.get("kind") == "declare_class":
-            parts.append("%s: declare a class for %s." % (g.players[int(ev["player"])].name, g.card(ev["card"]).label()))
-        elif t == "decide" and ev.get("kind") == "declare_value":
-            parts.append("%s: declare 2 or 5 for %s." % (g.players[int(ev["player"])].name,
-                                                          " + ".join(g.card(c).label() for c in ev.get("cards") or [ev["card"]])))
-        elif t == "declare":
-            if ev.get("suit"):
-                parts.append("%s is a %s while in play." % (g.card(ev["card"]).label(), CLASS_NAME.get(str(ev["suit"]), ev["suit"])))
-            else:
-                parts.append("%s counts %d while in play." % (g.card(ev["card"]).label(), int(ev.get("value", 0))))
-        elif t == "decide" and ev.get("kind") == "zone_move":
-            parts.append("Choose a card in play to move to the mission zone.")
-        elif t == "zone_move":
-            parts.append("%s moves to the mission zone." % g.card(ev["card"]).label())
-        elif t == "team_damage":
-            parts.append("%s deals %d team damage." % (ev.get("source", "Myla"), int(ev["damage"])))
-        elif t == "team_damage_prevented":
-            parts.append("Guardian: %s's %d team damage is prevented." % (ev.get("source", "Myla"), int(ev["damage"])))
-        elif t == "team_discard":
-            parts.append("%s discards %s (%d of %d)." % (
-                g.players[int(ev["player"])].name, g.card(ev["card"]).label(), int(ev["paid"]), int(ev["damage"])))
-        elif t == "team_damage_done":
-            parts.append("Team damage satisfied.")
-        elif t == "corrupt_banish":
-            if ev.get("source") == "hand":
-                parts.append("%s banishes %s from hand (Evergreen Mother)." % (
-                    g.players[int(ev["player"])].name, g.card(ev["banished"]).label()))
-            else:
-                parts.append("%s is corrupted: %s banished from the %s." % (
-                    g.card(ev["card"]).label(), g.card(ev["banished"]).label(), ev.get("source", "reserve deck")))
-        elif t == "corrupt_banish_none":
-            parts.append("%s is corrupted, but nothing is banished." % g.card(ev["card"]).label())
-        elif t == "decide" and ev.get("kind") == "mother_choice":
-            parts.append("Evergreen Mother: banish from the discard pile or the reserve?")
-        elif t == "decide" and ev.get("kind") == "mother_banish":
-            parts.append("Evergreen Mother: %s must banish a card from hand." % g.players[int(ev["player"])].name)
-        elif t == "druid_deal":
-            dealt = ev.get("dealt", [])
-            parts.append("Druid: the discard pile is dealt out (%s)." % ", ".join(
-                "%s %d" % (g.players[i].name, len(x)) for i, x in enumerate(dealt) if x))
-        elif t == "decide" and ev.get("kind") == "druid_assign":
-            parts.append("%s sorts the dealt cards." % g.players[int(ev["player"])].name)
-        elif t == "druid_assign":
-            bits = []
-            for slot, word in (("banish", "banished"), ("hand", "to hand"), ("top", "on top of the reserve"), ("bottom", "under the reserve")):
-                if ev.get(slot):
-                    bits.append("%s %s" % (g.card(ev[slot]).label(), word))
-            parts.append("Druid: %s: %s." % (g.players[int(ev["player"])].name, ", ".join(bits)))
-        elif t == "druid_done":
-            parts.append("%d card%s back to the discard pile, shuffled." % (int(ev["returned"]), "" if int(ev["returned"]) == 1 else "s"))
-        elif t == "decide" and ev.get("kind") == "chanter_declare":
-            parts.append("Chanter: declare how many cards everyone draws.")
-        elif t == "chanter_declare":
-            n = int(ev["count"])
-            parts.append("Chanter: %s declares %d%s." % (
-                g.players[int(ev["player"])].name, n,
-                "; " + ", ".join("%s draws %d" % (g.players[int(x["player"])].name, len(x["cards"])) for x in ev.get("drawn", [])) if n else ""))
-        elif t == "decide" and ev.get("kind") == "chanter_discard":
-            parts.append("%s discards down to the limit." % g.players[int(ev["player"])].name)
-        elif t == "chanter_discard":
-            parts.append("%s discards %s." % (g.players[int(ev["player"])].name, " + ".join(g.card(c).label() for c in ev["cards"])))
-        elif t == "decide" and ev.get("kind") == "pilgrim_banish":
-            parts.append("%s matches a pilgrim in the mission zone: banish it?" % g.card(ev["entering"]).label())
-        elif t == "pilgrim_banish":
-            parts.append("%s banished from the mission zone." % g.card(ev["pilgrim"]).label())
-        elif t == "pilgrim_skip":
-            parts.append("The pilgrims stay.")
-        elif t == "reserve_discard":
-            parts.append("%d card%s from the reserve to the discard pile." % (len(ev["cards"]), "" if len(ev["cards"]) == 1 else "s"))
-        elif t == "decide" and ev.get("kind") == "zone_banish":
-            parts.append("Exact kill: banish a mission zone card first?")
-        elif t == "zone_banish":
-            parts.append("%s banished from the mission zone." % g.card(ev["card"]).label())
-        elif t == "decide" and ev.get("kind") == "zone_build":
-            parts.append("Move cards in play to the mission zone?")
-        elif t == "zone_build":
-            parts.append("%s moves to the mission zone (enemy strength +%d)." % (g.card(ev["card"]).label(), int(ev.get("bonus", 0))))
-        elif t == "zone_build_stop":
-            parts.append("Nothing more moves to the zone.")
-        elif t == "decide" and ev.get("kind") == "discard_banish":
-            parts.append("Mission zone filled: banish any discards?")
-        elif t == "zone_filled":
-            parts.append("Banished %d; %d card%s healed under the reserve. The zone is closed." % (
-                len(ev["banished"]), int(ev["healed"]), "" if int(ev["healed"]) == 1 else "s"))
-        elif t == "decide" and ev.get("kind") == "discard_pick":
-            parts.append("Exact kill: put a discard pile card on top of the reserve?")
-        elif t == "discard_pick":
-            parts.append("%s from the discard pile on top of the reserve." % g.card(ev["card"]).label())
-        elif t == "discard_pick_skip":
-            parts.append("The discard pile stays.")
-        elif t == "decide" and ev.get("kind") == "pile_rescue":
-            parts.append("End of turn: rescue a captured card or rotate the piles.")
-        elif t == "pile_rescue":
-            parts.append("%s banished; %s rescued from pile %d to the discard pile." % (
-                g.card(ev["card"]).label(), g.card(ev["rescued"]).label(), int(ev["pile"]) + 1))
-        elif t == "pile_rotate":
-            parts.append("The captured piles rotate.")
-        elif t == "decide" and ev.get("kind") == "pile_to_reserve":
-            parts.append("Exact kill: move a captured card on top of the reserve?")
-        elif t == "pile_to_reserve":
-            parts.append("%s from pile %d on top of the reserve." % (g.card(ev["card"]).label(), int(ev["pile"]) + 1))
-        elif t == "pile_to_reserve_skip":
-            parts.append("The captured piles stay.")
-        # missions 10 to 12
-        elif t == "decide" and ev.get("kind") == "zone_feed":
-            parts.append("%s must put a hand card into the mission zone." % g.players[int(ev["player"])].name)
-        elif t == "zone_feed":
-            parts.append("%s goes into the mission zone." % g.card(ev["card"]).label())
-        elif t == "beast_reveal":
-            parts.append("%s beast revealed." % CLASS_NAME.get(str(ev.get("suit")), "A"))
-        elif t == "beast_effect":
-            where = "banished" if ev.get("to") == "banished" else "discarded"
-            parts.append("%s %s." % (g.card(ev["moved"]).label(), where))
-        elif t == "beast_skip":
-            parts.append("No beast this turn (exact kill).")
-        elif t == "beast_reshuffle":
-            parts.append("The beast deck is reformed.")
-        elif t == "decide" and ev.get("kind") in ("beast_discard", "beast_banish"):
-            parts.append("%s must %s a hand card." % (g.players[int(ev["player"])].name,
-                                                   "discard" if ev.get("kind") == "beast_discard" else "banish"))
-        elif t == "decide" and ev.get("kind") == "banish_order":
-            parts.append("Choose the order in which the mission zone is banished.")
-        elif t == "banish_order":
-            parts.append("Mission zone banished, %s on top." % g.card(ev["cards"][-1]).label())
-        elif t == "discard_banished":
-            parts.append("The discard pile (%d) is banished." % len(ev["cards"]))
-        elif t == "zone_skip":
-            parts.append("No card into the zone (exact kill).")
-        elif t == "banish_redirect":
-            parts.append("%s is restored: under the reserve instead of banished." % g.card(ev["card"]).label())
-        elif t == "reserve_redirect":
-            parts.append("%s is corrupted: bottom of the banished pile instead of the reserve." % g.card(ev["card"]).label())
-        # Evergreen
-        elif t == "bane":
-            parts.append("%s: %s." % ({16: "Lingering Dread: banished", 22: "The Fiery Crucible: discarded"}.get(int(ev.get("n", 0)), "Bane"),
-                                      g.card(ev["card"]).label()))
-        elif t == "zone_absorb":
-            parts.append("Absorbtion: the killing attack goes into the mission zone.")
-        elif t == "banished_shuffled":
-            parts.append("The banished pile is shuffled.")
-        elif t == "lake_banish":
-            parts.append("The Lake: %d reserve card%s banished." % (len(ev["cards"]), "" if len(ev["cards"]) == 1 else "s"))
-        elif t == "decide" and ev.get("kind") in ("zone_order", "zone_discard", "precision_strike", "restored_arrows",
-                                                   "zone_sibling", "zone_match", "close_call", "attack_discard", "poison"):
-            parts.append({"zone_order": "Choose the order of the mission zone.", "zone_discard": "Exact kill: discard a zone card first?",
-                          "precision_strike": "Precision Strike: take a card into hand.",
-                          "restored_arrows": "Restored Arrows: a banished card under the reserve?",
-                          "zone_sibling": "Squad of Siblings: move a matching zone card?",
-                          "zone_match": "Selfless Rescue: move a matching zone card?",
-                          "close_call": "A Close Call: pick a discard for the top of the reserve.",
-                          "attack_discard": "Eye-Level Sticks: discard a hand card.",
-                          "poison": "Choose Your Poison: discard, or the reserve feeds the zone."}[str(ev.get("kind"))])
-        elif t in ("zone_sibling", "zone_match", "zone_discard"):
-            parts.append("%s from the mission zone to the discard pile." % g.card(ev["card"]).label())
-        elif t in ("zone_sibling_skip", "zone_match_skip", "zone_discard_skip"):
-            parts.append("The mission zone stays.")
-        elif t == "zone_order":
-            parts.append("Mission zone discarded, %s on top." % g.card(ev["cards"][-1]).label())
-        elif t == "precision_strike":
-            parts.append("Precision Strike: %s into hand." % g.card(ev["card"]).label())
-        elif t == "restored_arrows":
-            parts.append("Restored Arrows: %s under the reserve." % g.card(ev["card"]).label())
-        elif t == "restored_arrows_skip":
-            parts.append("The banished pile stays.")
-        elif t == "close_call":
-            parts.append("A Close Call: the payment goes under the reserve.")
-        elif t == "close_call_pick":
-            parts.append("%s on top of the reserve." % g.card(ev["card"]).label())
-        elif t == "attack_discard":
-            parts.append("Eye-Level Sticks: %s discarded." % g.card(ev["card"]).label())
-        elif t == "poison":
-            parts.append("Choose Your Poison: %s discarded." % g.card(ev["card"]).label())
-        elif t == "poison_skip":
-            parts.append("Choose Your Poison: the top reserve card goes into the zone.")
-    return " ".join(parts)
-
-
 # ============================================================================ other screens
 class TextScreen(Screen):
     title = ""
@@ -4181,38 +4699,150 @@ class HistoryScreen(TextScreen):
 
 
 class SettingsScreen(Screen):
+    ROWS = [
+        ("show_hints", "Hint button in multiplayer games", False),
+        ("jester_may_choose_self", "Jester's player may choose themselves", False),
+        ("open_hands", "Open hands by default (pass and play)", False),
+        ("rules_card", "Show a mission's rules card when it first loads", True),
+        ("classic_faces", "Classic card faces: a 7 shows seven symbols, like a playing card", False),
+    ]
+    SOUND_ROWS = [
+        ("sound_effects", "Sound effects", True),
+        ("music", "Music", True),
+        ("sound_in_silent_mode", "Play sound when the phone is on silent", True),
+    ]
+
     def layout(self) -> None:
         if not hasattr(self, "app"):
             return
+        old = [v for v in self.subviews if isinstance(v, ui.ScrollView)]
+        keep_y = float(old[0].content_offset[1]) if old else 0.0
         for v in list(self.subviews):
             self.remove_subview(v)
-        w = self.width
+        w, h = self.width, self.height
         m = T.MARGIN
         y = T.TOP_INSET
         self.add_subview(make_button("‹ Back", lambda s: self.app.show(MenuScreen(self.app)), (m, y, 80, 36), False, 14))
         self.add_subview(make_label("Settings", (96, y, w - 110, 36), 18, True, T.TEXT, ui.ALIGN_LEFT))
         y += 56
-        rows = [
-            ("show_hints", "Hint button in multiplayer games", False),
-            ("jester_may_choose_self", "Jester's player may choose themselves", False),
-            ("open_hands", "Open hands by default (pass and play)", False),
-            ("rules_card", "Show a mission's rules card when it first loads", True),
-            ("classic_faces", "Classic card faces: a 7 shows seven symbols, like a playing card", False),
-        ]
-        for key, label, default in rows:
-            self.add_subview(make_label(label, (m, y, w - 2 * m - 60, 44), 15, False, T.TEXT, lines=2))
-            sw = ui.Switch(frame=(w - m - 51, y + 6, 51, 31))
+        # the rows scroll on a short phone
+        sv = ui.ScrollView(frame=(0, y, w, h - y - T.BOTTOM_INSET))
+        yy = 0.0
+        step = 56 if h >= 640 else 48      # a short phone: closer rows
+
+        def switch_row(key: str, label: str, default: bool, yy: float) -> float:
+            sv.add_subview(make_label(label, (m, yy, w - 2 * m - 60, 44), 15, False, T.TEXT, lines=2))
+            sw = Toggle(frame=(w - m - 51, yy + 6, 51, 31))
             sw.value = bool(self.app.settings.get(key, default))
             sw.action = (lambda k: lambda s: self._toggle(k, s.value))(key)
-            self.add_subview(sw)
-            y += 56
-        y += 10
-        self.add_subview(make_label("Saves live in %s" % store.save_dir(), (m, y, w - 2 * m, 60), 12, False, T.MUTED, lines=3))
+            sv.add_subview(sw)
+            return yy + step
+
+        for key, label, default in self.ROWS:
+            yy = switch_row(key, label, default, yy)
+        # the card backs: a tap on the button tries the next style; the card beside it shows it
+        from . import backs
+        from .widgets import BackSample
+        style = str(self.app.settings.get("card_back", backs.DEFAULT))
+        style = style if style in backs.STYLES else backs.DEFAULT
+        sv.add_subview(make_label("Card backs", (m, yy + 18, w - 2 * m - 170, 30), 15, False, T.TEXT))
+        btn = make_button(backs.NAMES[style] + " ›", self._next_back, (w - m - 160, yy + 14, 110, 36), False, 14)
+        sv.add_subview(btn)
+        sv.add_subview(BackSample(frame=(w - m - 42, yy, 42, 64)))
+        yy += 74
+        sv.add_subview(make_label("Sound", (m, yy, w - 2 * m, 24), 13, True, T.ACCENT))
+        yy += 28
+        for key, label, default in self.SOUND_ROWS:
+            yy = switch_row(key, label, default, yy)
+        yy = self._info_rows(sv, yy, w, m, step)
+        yy += 10
+        sv.add_subview(make_label("Saves live in %s" % store.save_dir(), (m, yy, w - 2 * m, 60), 12, False, T.MUTED, lines=3))
+        yy += 64
+        sv.content_size = (w, yy)
+        sv.content_offset = (0, max(0.0, min(keep_y, yy - sv.height)))
+        self.add_subview(sv)
+
+    def _info_rows(self, sv: ui.ScrollView, yy: float, w: float, m: float, step: float) -> float:
+        """Info Pop Ups [✓] ›: the master box (✗: no pop-ups, the short step sounds come
+        back) and, behind ›, every pop-up's own row in collapsible groups (collapsed at
+        first), each with its icon and its box. The master box keeps the rows' choices."""
+        from . import info
+        from .widgets import TickBox
+        settings = self.app.settings
+        master = info.popups_on(settings)
+        is_open = getattr(self, "info_open", False)
+        groups_open = getattr(self, "info_groups_open", set())
+        sv.add_subview(make_label("Info pop-ups", (m, yy + 10, w - 2 * m, 24), 13, True, T.ACCENT))
+        yy += 38
+        sv.add_subview(make_label("Info Pop Ups", (m, yy, w - 2 * m - 110, 44), 15, False, T.TEXT))
+        sv.add_subview(TickBox(master, self._set_info_master, frame=(w - m - 100, yy + 4, 36, 36)))
+        sv.add_subview(make_button("\u2304" if is_open else "\u203a", self._toggle_info_list,
+                                   (w - m - 52, yy + 4, 52, 36), False, 18))
+        yy += step
+        if not is_open:
+            return yy
+        off = set(settings.get("info_popups_off") or ())
+        for group in info.GROUPS:
+            rows = [r for r in info.ROWS if r[1] == group]
+            shown = sum(1 for r in rows if r[0] not in off)
+            head = make_button("", (lambda gr: lambda s: self._toggle_info_group(gr))(group),
+                               (m, yy + 2, w - 2 * m, 40), False, 15)
+            sv.add_subview(head)
+            sv.add_subview(make_label(group, (m + 14, yy + 2, w - 2 * m - 120, 40), 15, True, T.TEXT))
+            sv.add_subview(make_label("%d of %d  %s" % (shown, len(rows), "\u2304" if group in groups_open else "\u203a"),
+                                      (w - m - 110, yy + 2, 96, 40), 13, False, T.MUTED, ui.ALIGN_RIGHT))
+            yy += 46
+            if group not in groups_open:
+                continue
+            for rid, _, label, _, _ in rows:
+                icon = info.icon_for(settings, rid)
+                glyph = SUIT_SYMBOL.get(icon, icon) if icon != info.TREE else "\u2663"
+                sv.add_subview(make_label(glyph, (m + 14, yy, 30, 40), 18, True,
+                                          T.TEXT if master else T.MUTED, ui.ALIGN_CENTER))
+                sv.add_subview(make_label(label, (m + 50, yy, w - 2 * m - 110, 40), 14, False,
+                                          T.TEXT if master else T.MUTED))
+                sv.add_subview(TickBox(rid not in off, (lambda r: lambda v: self._set_info_row(r, v))(rid),
+                                       enabled=master, frame=(w - m - 46, yy + 4, 32, 32)))
+                yy += 42
+        return yy
+
+    def _set_info_master(self, on: bool) -> None:
+        self._set("info_popups", bool(on))
+        self.layout()
+
+    def _set_info_row(self, row_id: str, on: bool) -> None:
+        from . import info
+        info.set_row(self.app.settings, row_id, on)
+        self.app.save_settings()
+        self.layout()
+
+    def _toggle_info_list(self, sender) -> None:
+        self.info_open = not getattr(self, "info_open", False)
+        self.layout()
+
+    def _toggle_info_group(self, group: str) -> None:
+        groups = set(getattr(self, "info_groups_open", set()))
+        groups.symmetric_difference_update([group])
+        self.info_groups_open = groups
+        self.layout()
+
+    def _next_back(self, sender) -> None:
+        from . import backs
+        style = str(self.app.settings.get("card_back", backs.DEFAULT))
+        style = style if style in backs.ORDER else backs.DEFAULT     # as shown on the button
+        self._set("card_back", backs.ORDER[(backs.ORDER.index(style) + 1) % len(backs.ORDER)])
+        self.layout()
 
     def _toggle(self, key: str, value: bool) -> None:
-        self.app.settings[key] = bool(value)
+        self._set(key, bool(value))
+
+    def _set(self, key: str, value) -> None:
+        self.app.settings[key] = value
         self.app.save_settings()
         apply_face_style(self.app.settings)
+        if key in ("sound_effects", "music", "sound_in_silent_mode"):
+            self.app.audio.apply_settings()
+            self.app.audio.music(self.music_slot())     # music back on: the menus' track
 
 
 RULES_TEXT = """Defeat all 12 enemies: four Jacks (20 health, 10 attack), then four Queens (30/15), then four Kings (40/20).
